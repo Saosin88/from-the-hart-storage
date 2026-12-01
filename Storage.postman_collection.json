@@ -2,7 +2,7 @@
 	"info": {
 		"_postman_id": "a1b2c3d4-e5f6-4a5b-8c9d-0e1f2a3b4c5d",
 		"name": "From The Hart - Storage API",
-		"description": "Secure cloud storage API for From The Hart platform.\n\n## Features\n- Health monitoring and status checks\n- CloudFront signed access for secure file access\n- File and folder listing with metadata\n- Folder creation\n- RESTful API design\n- Comprehensive error handling\n\n## Authentication\nEvery request goes through the API Gateway. Send the ID token in the standard\n`Authorization: Bearer <jwt>` header. The token MUST belong to a Principal whose\ncustom claims include `entitlements: [\"storage\"]` — otherwise protected endpoints\nreturn 403 FORBIDDEN. The gateway internally renames this to\n`X-From-The-Hart-Authorization` before forwarding to the Storage Lambda; clients\nnever set that header themselves.\n\n## Environment Variables\n- `base_url`: API Gateway base URL (prod: https://api.fromthehart.tech; for local\n  dev use your `wrangler dev` URL, e.g. http://localhost:8787)\n- `jwt_token`: a valid ID token from a Principal holding the `storage` entitlement\n  (obtain via POST /auth/login after the Principal has been granted `storage`)\n- `user_id`: the Firebase UID (Principal ID) you are testing as",
+		"description": "Secure cloud storage API for From The Hart platform.\n\n## Features\n- Health monitoring and status checks\n- CloudFront signed access for secure file access\n- File and folder listing with metadata\n- Folder creation\n- RESTful API design\n- Comprehensive error handling\n\n## Authentication\nEvery request goes through the API Gateway. Send the ID token in the standard\n`Authorization: Bearer <jwt>` header. The token MUST belong to a Principal whose\ncustom claims include `entitlements: [\"storage\"]` — otherwise protected endpoints\nreturn 403 FORBIDDEN. The gateway internally renames this to\n`X-From-The-Hart-Authorization` before forwarding to the Storage Lambda; clients\nnever set that header themselves.\n\n## Variables (set these in a Postman environment or global scope)\n- `base_url`: API Gateway base URL (prod: https://api.fromthehart.tech; for local\n  dev use your `wrangler dev` URL, e.g. http://localhost:8787)\n- `jwt_token`: a valid ID token from a Principal holding the `storage` entitlement\n  (obtain via POST /auth/login after the Principal has been granted `storage`)\n- `user_id`: the Firebase UID (Principal ID) you are testing as",
 		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
 	},
 	"item": [
@@ -350,7 +350,7 @@
 								"folders"
 							]
 						},
-						"description": "Create a new folder in the user's storage.\n\n**Authentication:** Requires a valid JWT token in the X-From-The-Hart-Authorization header.\n\n**Path Requirements:**\n- Must end with a trailing slash (e.g., 'media/')\n- Must not start with a leading slash\n- Must not contain '//' sequences\n- Must not contain '.' or '..' path segments\n\n**Parent Folder Requirements:**\n- Parent folder must exist before creating nested folders\n- Root-level folders (e.g., 'media/') can be created without a parent\n\n**Idempotent Operation:**\n- Creating an existing folder returns the folder metadata without error\n\n**Examples:**\n- Root folder: {\"path\": \"media/\"}\n- Nested folder: {\"path\": \"media/photos/\"} (requires 'media/' to exist)"
+						"description": "Create a new folder in the user's storage.\n\n**Authentication:** Requires a valid JWT token in the Authorization: Bearer header.\n\n**Path Requirements:**\n- Must end with a trailing slash (e.g., 'media/')\n- Must not start with a leading slash\n- Must not contain '//' sequences\n- Must not contain '.' or '..' path segments\n\n**Parent Folder Requirements:**\n- Parent folder must exist before creating nested folders\n- Root-level folders (e.g., 'media/') can be created without a parent\n\n**Idempotent Operation:**\n- Creating an existing folder returns the folder metadata without error\n\n**Examples:**\n- Root folder: {\"path\": \"media/\"}\n- Nested folder: {\"path\": \"media/photos/\"} (requires 'media/' to exist)"
 					},
 					"response": [
 						{
@@ -359,7 +359,7 @@
 								"method": "POST",
 								"header": [
 									{
-										"key": "X-From-The-Hart-Authorization",
+										"key": "Authorization",
 										"value": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
 										"type": "text"
 									},
@@ -402,7 +402,7 @@
 								"method": "POST",
 								"header": [
 									{
-										"key": "X-From-The-Hart-Authorization",
+										"key": "Authorization",
 										"value": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
 										"type": "text"
 									},
@@ -483,7 +483,7 @@
 								"method": "POST",
 								"header": [
 									{
-										"key": "X-From-The-Hart-Authorization",
+										"key": "Authorization",
 										"value": "Bearer invalid_token",
 										"type": "text"
 									},
@@ -526,7 +526,7 @@
 								"method": "POST",
 								"header": [
 									{
-										"key": "X-From-The-Hart-Authorization",
+										"key": "Authorization",
 										"value": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
 										"type": "text"
 									},
@@ -569,7 +569,7 @@
 								"method": "POST",
 								"header": [
 									{
-										"key": "X-From-The-Hart-Authorization",
+										"key": "Authorization",
 										"value": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
 										"type": "text"
 									},
@@ -892,22 +892,9 @@
 	],
 	"variable": [
 		{
-			"key": "base_url",
-			"value": "https://api.fromthehart.tech",
-			"type": "string",
-			"description": "API Gateway base URL (prod). Override for dev or local wrangler."
-		},
-		{
-			"key": "jwt_token",
-			"value": "",
-			"type": "string",
-			"description": "Valid ID token from a Principal holding the 'storage' entitlement."
-		},
-		{
 			"key": "user_id",
 			"value": "test-user-123",
-			"type": "string",
-			"description": "Firebase UID (Principal ID) of the Principal you are testing as."
+			"type": "string"
 		}
 	]
 }
