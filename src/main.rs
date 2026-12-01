@@ -33,15 +33,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .map(|c| c.domain.clone());
 
-    let state = from_the_hart_storage::state::AppState::new(
-        #[cfg(feature = "sqs")]
-        Some(s3_repo),
-        ddb_repo,
-        #[cfg(feature = "sqs")]
-        Some(metadata_service),
-        cloudfront_signer,
-        cf_domain,
-    );
+    let state = from_the_hart_storage::state::AppState::new(ddb_repo)
+        .with_http(cloudfront_signer, cf_domain);
+    #[cfg(feature = "sqs")]
+    let state = state.with_sqs(Some(s3_repo), Some(metadata_service));
 
     let app = routes::configure_routes(state).layer(TraceLayer::new_for_http());
 

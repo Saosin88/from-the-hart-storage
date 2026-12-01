@@ -2,14 +2,45 @@ name: Build and Push Docker Image to ECR
 
 on:
   push:
-    branches: dev
+    branches: [dev]
     paths-ignore:
       - "Docs/**"
   workflow_dispatch:
 
 jobs:
+  quality:
+    name: Quality gates
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      # Reads the pinned toolchain from rust-toolchain.toml, so CI and local dev
+      # run the same rustfmt/clippy — otherwise formatting drift reappears.
+      - name: Set up Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Test
+        run: cargo test --all-targets
+
   build:
     name: Build ${{ matrix.target.name }}
+    needs: quality
     runs-on: ubuntu-latest
     environment: dev
     strategy:

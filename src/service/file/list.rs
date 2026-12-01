@@ -46,7 +46,7 @@ mod tests {
         let mock_repo = MockDynamoDbRepository::new();
         let mock_repo = mock_repo.with_find_view_links_response(Err(StorageError::DynamoDb {
             context: "Error".into(),
-            source: anyhow::anyhow!("Error"),
+            source: Some(anyhow::anyhow!("Error")),
         }));
 
         let result = list_folder_contents("user", "folder", 10, None, &mock_repo).await;

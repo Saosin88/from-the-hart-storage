@@ -34,17 +34,17 @@ impl SsmRepositoryTrait for SsmRepository {
             .await
             .map_err(|e| StorageError::Ssm {
                 context: format!("Failed to get SSM parameter: {}", path),
-                source: e.into(),
+                source: Some(e.into()),
             })?;
 
         let parameter = response.parameter.ok_or_else(|| StorageError::Ssm {
             context: format!("SSM parameter not found: {}", path),
-            source: anyhow::anyhow!("Parameter is None"),
+            source: None,
         })?;
 
         let value = parameter.value.ok_or_else(|| StorageError::Ssm {
             context: format!("SSM parameter value is empty: {}", path),
-            source: anyhow::anyhow!("Parameter value is None"),
+            source: None,
         })?;
 
         Ok(value)

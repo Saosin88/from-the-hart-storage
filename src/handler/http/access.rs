@@ -2,62 +2,38 @@ use crate::{
     error::StorageError,
     handler::http::{
         dto::{SignedAccessData, SignedAccessResponse},
+        entitlement::StorageUser,
         error::HttpError,
     },
     state::AppState,
-    utils::jwt::extract_user_id_from_jwt,
 };
-use aide::{axum::IntoApiResponse, transform::TransformOperation};
 use aide::openapi::{
     HeaderStyle, Parameter, ParameterData, ParameterSchemaOrContent, ReferenceOr, SchemaObject,
 };
-use serde_json::json;
+use aide::transform::TransformOperation;
 use axum::{
-    extract::State,
-    http::{header, HeaderMap, StatusCode},
-    response::IntoResponse,
     Json,
+    extract::State,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
 };
+use serde_json::json;
 
 const COOKIE_DOMAIN: &str = ".fromthehart.tech";
 
 pub async fn get_signed_access(
     State(state): State<AppState>,
-    headers: HeaderMap,
-) -> impl IntoApiResponse {
-    let auth_header = match headers
-        .get("X-From-The-Hart-Authorization")
-        .and_then(|h| h.to_str().ok())
-    {
-        Some(h) => h,
-        None => {
-            let error = StorageError::InvalidRequest {
-                context: "Missing Authorization header".to_string(),
-                source: anyhow::anyhow!("Authorization header is required"),
-            };
-            return HttpError::from(error).into_response();
-        }
-    };
-
-    let user_id = match extract_user_id_from_jwt(auth_header) {
-        Ok(id) => id,
-        Err(e) => return HttpError::from(e).into_response(),
-    };
-
-    let cloudfront_signer = match state.cloudfront_signer.as_ref() {
-        Some(signer) => signer,
-        None => {
-            let error = StorageError::NotInitialized {
+    StorageUser(user_id): StorageUser,
+) -> Result<Response, HttpError> {
+    let cloudfront_signer =
+        state
+            .cloudfront_signer
+            .as_ref()
+            .ok_or_else(|| StorageError::NotInitialized {
                 context: "CloudFront signer not configured".to_string(),
-            };
-            return HttpError::from(error).into_response();
-        }
-    };
+            })?;
 
-    let signed_access = match cloudfront_signer.sign_user_directory(&user_id) {
-        Ok(access) => access,
-        Err(e) => return HttpError::from(e).into_response(),
-    };
+    let signed_access = cloudfront_signer.sign_user_directory(&user_id)?;
 
     let response_data = SignedAccessData {
         resource_pattern: signed_access.resource_pattern,
@@ -85,7 +61,7 @@ pub async fn get_signed_access(
             signed_access.policy, COOKIE_DOMAIN, max_age
         )
         .parse()
-        .unwrap(),
+        .expect("cookie header value must be valid"),
     );
 
     response_headers.append(
@@ -95,7 +71,7 @@ pub async fn get_signed_access(
             signed_access.signature, COOKIE_DOMAIN, max_age
         )
         .parse()
-        .unwrap(),
+        .expect("cookie header value must be valid"),
     );
 
     response_headers.append(
@@ -105,10 +81,10 @@ pub async fn get_signed_access(
             signed_access.key_pair_id, COOKIE_DOMAIN, max_age
         )
         .parse()
-        .unwrap(),
+        .expect("cookie header value must be valid"),
     );
 
-    response
+    Ok(response)
 }
 
 pub fn get_signed_access_docs(mut op: TransformOperation) -> TransformOperation {
@@ -133,12 +109,16 @@ pub fn get_signed_access_docs(mut op: TransformOperation) -> TransformOperation 
     .tag("Storage")
     .response::<200, Json<SignedAccessResponse>>()
     .response::<401, Json<crate::handler::http::error::HttpErrorResponse>>()
+    .response::<403, Json<crate::handler::http::error::HttpErrorResponse>>()
     .response::<500, Json<crate::handler::http::error::HttpErrorResponse>>();
 
-    // Add the auth header parameter manually (not auto-detected since handler uses HeaderMap)
+    // Add the auth header parameter manually: `StorageUser`'s `OperationInput` impl
+    // is empty, so aide cannot infer it from the extractor.
     {
         let operation = op.inner_mut();
-        operation.parameters.push(ReferenceOr::Item(Parameter::Header {
+        operation
+            .parameters
+            .push(ReferenceOr::Item(Parameter::Header {
             parameter_data: ParameterData {
                 name: "X-From-The-Hart-Authorization".to_string(),
                 description: Some(
@@ -169,52 +149,20 @@ pub fn get_signed_access_docs(mut op: TransformOperation) -> TransformOperation 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repository::mock::{MockDynamoDbRepository, MockMetadataService};
+    use crate::repository::mock::MockDynamoDbRepository;
     use axum::http::StatusCode;
     use std::sync::Arc;
 
     #[tokio::test]
-    async fn test_get_signed_access_missing_auth_header() {
-        let dynamodb_mock = MockDynamoDbRepository::new();
-        let metadata_mock = MockMetadataService::new();
-        let state = AppState::new(
-            None,
-            Arc::new(dynamodb_mock),
-            Some(Arc::new(metadata_mock)),
-            None,
-            None,
-        );
-
-        let headers = HeaderMap::new();
-
-        let response = get_signed_access(State(state), headers)
-            .await
-            .into_response();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
     async fn test_get_signed_access_cloudfront_not_configured() {
         let dynamodb_mock = MockDynamoDbRepository::new();
-        let metadata_mock = MockMetadataService::new();
-        let state = AppState::new(
-            None,
-            Arc::new(dynamodb_mock),
-            Some(Arc::new(metadata_mock)),
-            None,
-            None,
-        );
+        let state = AppState::new(Arc::new(dynamodb_mock));
 
-        let mut headers = HeaderMap::new();
-        let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoidGVzdC11c2VyLTEyMyIsImV4cCI6OTk5OTk5OTk5OX0.fake_signature";
-        headers.insert(
-            "X-From-The-Hart-Authorization",
-            format!("Bearer {}", token).parse().unwrap(),
-        );
-
-        let response = get_signed_access(State(state), headers)
-            .await
-            .into_response();
+        let response =
+            match get_signed_access(State(state), StorageUser("test-user-123".into())).await {
+                Ok(resp) => resp,
+                Err(err) => err.into_response(),
+            };
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

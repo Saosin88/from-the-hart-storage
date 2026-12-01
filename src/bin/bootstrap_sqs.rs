@@ -7,7 +7,7 @@ use from_the_hart_storage::{
 };
 
 use aws_lambda_events::event::sqs::SqsEvent;
-use lambda_runtime::{run, service_fn, Error, LambdaEvent};
+use lambda_runtime::{Error, LambdaEvent, run, service_fn};
 use std::sync::Arc;
 use tracing::info;
 
@@ -27,15 +27,8 @@ async fn main() -> Result<(), Error> {
     let ddb_repo = Arc::new(DynamoDbRepository::new().await);
     let metadata_service = Arc::new(MetadataService::new());
 
-    let state = from_the_hart_storage::state::AppState::new(
-        Some(s3_repo),
-        ddb_repo,
-        Some(metadata_service),
-        #[cfg(feature = "http")]
-        None,
-        #[cfg(feature = "http")]
-        None,
-    );
+    let state = from_the_hart_storage::state::AppState::new(ddb_repo)
+        .with_sqs(Some(s3_repo), Some(metadata_service));
 
     run(service_fn(move |event: LambdaEvent<SqsEvent>| {
         let state = state.clone();

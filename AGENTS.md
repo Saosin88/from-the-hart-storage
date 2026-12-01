@@ -11,11 +11,15 @@
 
 ```bash
 cargo test --all-targets             # All tests (unit + doc)
-cargo clippy --all-targets --all-features  # Lint
+cargo clippy --all-targets --all-features -- -D warnings  # Lint (warnings are failures)
 cargo fmt --check                    # Format check (CI)
 RUST_LOG=info APP_ENVIRONMENT=local cargo run  # Local dev
 cargo build --profile release-dev --features http  # Fast CI build for Lambda
 ```
+
+> ⚠️ All three gates run in CI before the images are built (`.github/workflows/build-and-push-dev.yml`,
+> job `quality`) using the toolchain pinned in `rust-toolchain.toml`. If they fail, the build and
+> deploy are skipped — fix the code rather than reformatting unrelated files.
 
 ## Project Structure
 
@@ -52,6 +56,7 @@ Gated by the `sqs` feature flag. Runs after S3 object creation; writes the enric
 - **Dependency injection** — `start_time`, `cloudfront_domain`, and `timezone` are injected via `AppState` or function params, never read from global `OnceLock`.
 - **`AppState`** holds all runtime dependencies as `Arc<dyn Trait>` with feature-gated `Option` fields. The `new()` constructor is called in each entry point (`main.rs`, `bootstrap_http.rs`, `bootstrap_sqs.rs`).
 - **Handler flattening** — handlers live directly under `handler/http/`, not nested under `handler/http/storage/`.
+- **Protected routes go behind the gate** — in `handler/http/routes.rs`, every route that is not `health` or `documentation*` belongs in the `protected_router` (which carries `route_layer(from_fn(entitlement_gate))`), and its handler takes `StorageUser` as an extractor. Handlers MUST NOT read or decode `X-From-The-Hart-Authorization` themselves — the gate decodes it exactly once and injects `Claims` into request extensions. A new extractor used with `api_route` also needs `impl aide::OperationInput` (see `StorageUser`).
 - **ViewLink** — central domain type; see CONTEXT.md for definition. `for_owner()` and `for_owner_folder()` are the canonical constructors.
 - **Trailing-Slash Routing:** The wildcard `GET /storage/{user_id}/{*path}` uses path-based routing to distinguish folder listing from file retrieval:
   - Path **ends with `/`** or is **empty** → Folder Listing

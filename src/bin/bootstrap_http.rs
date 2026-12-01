@@ -33,15 +33,8 @@ async fn main() -> Result<(), Error> {
         .as_ref()
         .map(|c| c.domain.clone());
 
-    let state = from_the_hart_storage::state::AppState::new(
-        #[cfg(feature = "sqs")]
-        None,
-        ddb_repo,
-        #[cfg(feature = "sqs")]
-        None,
-        cloudfront_signer,
-        cf_domain,
-    );
+    let state = from_the_hart_storage::state::AppState::new(ddb_repo)
+        .with_http(cloudfront_signer, cf_domain);
 
     let app = routes::configure_routes(state);
     let app = ServiceBuilder::new()

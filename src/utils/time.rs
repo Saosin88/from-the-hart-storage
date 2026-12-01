@@ -9,7 +9,7 @@ pub fn current_timestamp_millis() -> Result<u128, String> {
         .map_err(|e| format!("Failed to get timestamp: {}", e))
 }
 
-#[must_use] 
+#[must_use]
 #[allow(clippy::cast_possible_truncation)]
 // Unix epoch millis won't overflow i64 for millions of years
 pub fn now_as_unix_millis() -> i64 {
@@ -19,8 +19,12 @@ pub fn now_as_unix_millis() -> i64 {
         .as_millis() as i64
 }
 
-#[must_use] 
-pub fn parse_media_datetime_with_offset(date_str: &str, offset: Option<&str>, timezone: Option<Tz>) -> Option<i64> {
+#[must_use]
+pub fn parse_media_datetime_with_offset(
+    date_str: &str,
+    offset: Option<&str>,
+    timezone: Option<Tz>,
+) -> Option<i64> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(date_str) {
         return Some(dt.timestamp_millis());
     }
@@ -65,5 +69,3 @@ fn parse_naive_datetime(date_str: &str) -> Option<NaiveDateTime> {
 
     None
 }
-
-

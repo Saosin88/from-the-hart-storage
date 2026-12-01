@@ -6,22 +6,22 @@ use crate::service::models::ViewLink;
 fn validate_folder_path(folder_path: &str) -> Result<(), StorageError> {
     if !folder_path.ends_with('/') {
         return Err(StorageError::InvalidRequest {
-            context: "Folder path must end with '/'".to_string(),
-            source: anyhow::anyhow!("Invalid folder path: {}", folder_path),
+            context: format!("Folder path '{folder_path}' must end with '/'"),
+            source: None,
         });
     }
 
     if folder_path.starts_with('/') {
         return Err(StorageError::InvalidRequest {
-            context: "Folder path must not start with '/'".to_string(),
-            source: anyhow::anyhow!("Invalid folder path: {}", folder_path),
+            context: format!("Folder path '{folder_path}' must not start with '/'"),
+            source: None,
         });
     }
 
     if folder_path.contains("//") {
         return Err(StorageError::InvalidRequest {
-            context: "Folder path must not contain '//' sequences".to_string(),
-            source: anyhow::anyhow!("Invalid folder path: {}", folder_path),
+            context: format!("Folder path '{folder_path}' must not contain '//' sequences"),
+            source: None,
         });
     }
 
@@ -34,8 +34,10 @@ fn validate_folder_path(folder_path: &str) -> Result<(), StorageError> {
     for segment in &segments {
         if *segment == "." || *segment == ".." {
             return Err(StorageError::InvalidRequest {
-                context: "Folder path must not contain '.' or '..' segments".to_string(),
-                source: anyhow::anyhow!("Invalid folder path: {}", folder_path),
+                context: format!(
+                    "Folder path '{folder_path}' must not contain '.' or '..' segments"
+                ),
+                source: None,
             });
         }
     }
@@ -269,7 +271,7 @@ mod tests {
         let mock_repo = MockDynamoDbRepository::new().with_folder_exists_response(Err(
             StorageError::DynamoDb {
                 context: "Database error".to_string(),
-                source: anyhow::anyhow!("Connection failed"),
+                source: Some(anyhow::anyhow!("Connection failed")),
             },
         ));
 

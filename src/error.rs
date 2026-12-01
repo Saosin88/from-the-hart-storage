@@ -6,7 +6,7 @@ pub enum StorageError {
     InvalidRequest {
         context: String,
         #[source]
-        source: anyhow::Error,
+        source: Option<anyhow::Error>,
     },
 
     #[error("Service not initialized: {context}")]
@@ -33,7 +33,7 @@ pub enum StorageError {
     DynamoDb {
         context: String,
         #[source]
-        source: anyhow::Error,
+        source: Option<anyhow::Error>,
     },
 
     #[error("Metadata extraction error: {context}")]
@@ -74,13 +74,18 @@ pub enum StorageError {
     JwtParse {
         context: String,
         #[source]
-        source: anyhow::Error,
+        source: Option<anyhow::Error>,
     },
 
     #[error("SSM error: {context}")]
     Ssm {
         context: String,
         #[source]
-        source: anyhow::Error,
+        source: Option<anyhow::Error>,
     },
+
+    /// Authorization failure (403). `context` is for logs only and is never
+    /// returned to the client.
+    #[error("Forbidden: {context}")]
+    Forbidden { context: String },
 }

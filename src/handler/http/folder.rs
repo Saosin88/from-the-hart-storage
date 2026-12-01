@@ -1,67 +1,39 @@
 use crate::{
-    error::StorageError,
     handler::http::{
         dto::{CreateFolderRequest, CreateFolderResponse, FolderData},
+        entitlement::StorageUser,
         error::HttpError,
     },
     service::folder::create,
     state::AppState,
-    utils::jwt::extract_user_id_from_jwt,
 };
-use aide::{axum::IntoApiResponse, transform::TransformOperation};
 use aide::openapi::{
     HeaderStyle, Parameter, ParameterData, ParameterSchemaOrContent, ReferenceOr, SchemaObject,
 };
-use serde_json::json;
+use aide::transform::TransformOperation;
 use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
     Json,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
 };
+use serde_json::json;
 
 pub async fn create_folder(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    StorageUser(user_id): StorageUser,
     Json(body): Json<CreateFolderRequest>,
-) -> impl IntoApiResponse {
-    let auth_header = match headers
-        .get("X-From-The-Hart-Authorization")
-        .and_then(|h| h.to_str().ok())
-    {
-        Some(h) => h,
-        None => {
-            let error = StorageError::InvalidRequest {
-                context: "Missing Authorization header".to_string(),
-                source: anyhow::anyhow!("Authorization header is required"),
-            };
-            return HttpError::from(error).into_response();
-        }
-    };
-
-    let user_id = match extract_user_id_from_jwt(auth_header) {
-        Ok(id) => id,
-        Err(e) => return HttpError::from(e).into_response(),
-    };
-
-    let view_link = match create::create_folder(
-        state.dynamo_db_repository.as_ref(),
-        &user_id,
-        &body.path,
-    )
-    .await
-    {
-        Ok(vl) => vl,
-        Err(e) => return HttpError::from(e).into_response(),
-    };
+) -> Result<Response, HttpError> {
+    let view_link =
+        create::create_folder(state.dynamo_db_repository.as_ref(), &user_id, &body.path).await?;
 
     let folder_data = FolderData::from(view_link);
 
-    (
+    Ok((
         StatusCode::OK,
         Json(CreateFolderResponse { data: folder_data }),
     )
-        .into_response()
+        .into_response())
 }
 
 pub fn create_folder_docs(mut op: TransformOperation) -> TransformOperation {
@@ -87,13 +59,17 @@ pub fn create_folder_docs(mut op: TransformOperation) -> TransformOperation {
     .response::<200, Json<CreateFolderResponse>>()
     .response::<400, Json<crate::handler::http::error::HttpErrorResponse>>()
     .response::<401, Json<crate::handler::http::error::HttpErrorResponse>>()
+    .response::<403, Json<crate::handler::http::error::HttpErrorResponse>>()
     .response::<404, Json<crate::handler::http::error::HttpErrorResponse>>()
     .response::<500, Json<crate::handler::http::error::HttpErrorResponse>>();
 
-    // Add the auth header parameter manually (not auto-detected since handler uses HeaderMap)
+    // Add the auth header parameter manually: `StorageUser`'s `OperationInput` impl
+    // is empty, so aide cannot infer it from the extractor.
     {
         let operation = op.inner_mut();
-        operation.parameters.push(ReferenceOr::Item(Parameter::Header {
+        operation
+            .parameters
+            .push(ReferenceOr::Item(Parameter::Header {
             parameter_data: ParameterData {
                 name: "X-From-The-Hart-Authorization".to_string(),
                 description: Some(
@@ -124,21 +100,14 @@ pub fn create_folder_docs(mut op: TransformOperation) -> TransformOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repository::mock::{MockDynamoDbRepository, MockMetadataService};
+    use crate::repository::mock::MockDynamoDbRepository;
     use crate::service::models::ViewLink;
     use crate::utils::time;
     use axum::http::StatusCode;
     use std::sync::Arc;
 
     fn create_test_state(mock_repo: MockDynamoDbRepository) -> AppState {
-        let metadata_mock = MockMetadataService::new();
-        AppState::new(
-            None,
-            Arc::new(mock_repo),
-            Some(Arc::new(metadata_mock)),
-            None,
-            None,
-        )
+        AppState::new(Arc::new(mock_repo))
     }
 
     fn mock_view_link(
@@ -161,43 +130,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_create_folder_missing_auth_header() {
-        let mock_repo = MockDynamoDbRepository::new();
-        let state = create_test_state(mock_repo);
-
-        let headers = HeaderMap::new();
-        let body = CreateFolderRequest {
-            path: "media/".to_string(),
-        };
-
-        let response = create_folder(State(state), headers, Json(body))
-            .await
-            .into_response();
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn test_create_folder_invalid_jwt() {
-        let mock_repo = MockDynamoDbRepository::new();
-        let state = create_test_state(mock_repo);
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "X-From-The-Hart-Authorization",
-            "Bearer invalid_token".parse().unwrap(),
-        );
-
-        let body = CreateFolderRequest {
-            path: "media/".to_string(),
-        };
-
-        let response = create_folder(State(state), headers, Json(body))
-            .await
-            .into_response();
-
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    fn user() -> StorageUser {
+        StorageUser("test-user-123".into())
     }
 
     #[tokio::test]
@@ -205,20 +139,14 @@ mod tests {
         let mock_repo = MockDynamoDbRepository::new();
         let state = create_test_state(mock_repo);
 
-        let mut headers = HeaderMap::new();
-        let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoidGVzdC11c2VyLTEyMyIsImV4cCI6OTk5OTk5OTk5OX0.fake_signature";
-        headers.insert(
-            "X-From-The-Hart-Authorization",
-            format!("Bearer {}", token).parse().unwrap(),
-        );
-
         let body = CreateFolderRequest {
             path: "media".to_string(),
         };
 
-        let response = create_folder(State(state), headers, Json(body))
-            .await
-            .into_response();
+        let response = match create_folder(State(state), user(), Json(body)).await {
+            Ok(resp) => resp,
+            Err(err) => err.into_response(),
+        };
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
@@ -229,20 +157,14 @@ mod tests {
 
         let state = create_test_state(mock_repo);
 
-        let mut headers = HeaderMap::new();
-        let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoidGVzdC11c2VyLTEyMyIsImV4cCI6OTk5OTk5OTk5OX0.fake_signature";
-        headers.insert(
-            "X-From-The-Hart-Authorization",
-            format!("Bearer {}", token).parse().unwrap(),
-        );
-
         let body = CreateFolderRequest {
             path: "media/photos/".to_string(),
         };
 
-        let response = create_folder(State(state), headers, Json(body))
-            .await
-            .into_response();
+        let response = match create_folder(State(state), user(), Json(body)).await {
+            Ok(resp) => resp,
+            Err(err) => err.into_response(),
+        };
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
@@ -260,20 +182,13 @@ mod tests {
 
         let state = create_test_state(mock_repo);
 
-        let mut headers = HeaderMap::new();
-        let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoidGVzdC11c2VyLTEyMyIsImV4cCI6OTk5OTk5OTk5OX0.fake_signature";
-        headers.insert(
-            "X-From-The-Hart-Authorization",
-            format!("Bearer {}", token).parse().unwrap(),
-        );
-
         let body = CreateFolderRequest {
             path: "media/".to_string(),
         };
 
-        let response = create_folder(State(state), headers, Json(body))
+        let response = create_folder(State(state), user(), Json(body))
             .await
-            .into_response();
+            .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
     }
@@ -291,20 +206,13 @@ mod tests {
 
         let state = create_test_state(mock_repo);
 
-        let mut headers = HeaderMap::new();
-        let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyX2lkIjoidGVzdC11c2VyLTEyMyIsImV4cCI6OTk5OTk5OTk5OX0.fake_signature";
-        headers.insert(
-            "X-From-The-Hart-Authorization",
-            format!("Bearer {}", token).parse().unwrap(),
-        );
-
         let body = CreateFolderRequest {
             path: "media/".to_string(),
         };
 
-        let response = create_folder(State(state), headers, Json(body))
+        let response = create_folder(State(state), user(), Json(body))
             .await
-            .into_response();
+            .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
     }

@@ -1,23 +1,21 @@
 use crate::{
-    handler::http::{dto::HealthResponse, error::HttpErrorResponse},
+    handler::http::{dto::HealthResponse, error::HttpError, error::HttpErrorResponse},
     service::health,
     state::AppState,
 };
 
-use aide::{axum::IntoApiResponse, transform::TransformOperation};
-use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
+use aide::transform::TransformOperation;
+use axum::{
+    Json,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 
-pub async fn health(State(state): State<AppState>) -> impl IntoApiResponse {
-    match health::get_health_status(state.start_time) {
-        Ok(status) => {
-            let response = HealthResponse::from(status);
-            (StatusCode::OK, Json(response)).into_response()
-        }
-        Err(err) => {
-            let http_error = crate::handler::http::error::HttpError::from(err);
-            http_error.into_response()
-        }
-    }
+pub async fn health(State(state): State<AppState>) -> Result<Response, HttpError> {
+    let status = health::get_health_status(state.start_time)?;
+    let response = HealthResponse::from(status);
+    Ok((StatusCode::OK, Json(response)).into_response())
 }
 
 pub fn health_docs(op: TransformOperation) -> TransformOperation {
@@ -49,21 +47,14 @@ pub fn health_docs(op: TransformOperation) -> TransformOperation {
 mod tests {
     use super::*;
     use crate::handler::http::routes;
-    use crate::repository::mock::{MockDynamoDbRepository, MockMetadataService};
+    use crate::repository::mock::MockDynamoDbRepository;
     use crate::state::AppState;
     use axum::http::StatusCode;
     use axum_test::TestServer;
     use std::sync::Arc;
 
     fn create_test_state() -> AppState {
-        let metadata_mock = MockMetadataService::new();
-        AppState::new(
-            None,
-            Arc::new(MockDynamoDbRepository::new()),
-            Some(Arc::new(metadata_mock)),
-            None,
-            None,
-        )
+        AppState::new(Arc::new(MockDynamoDbRepository::new()))
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ pub fn url_decode(s: &str) -> Result<String, StorageError> {
         })
 }
 
-#[must_use] 
+#[must_use]
 pub fn clean_value(raw: &str) -> String {
     let mut v = raw.trim().to_string();
 
@@ -25,7 +25,7 @@ pub fn clean_value(raw: &str) -> String {
     v.trim().to_string()
 }
 
-#[must_use] 
+#[must_use]
 pub fn sha256_hash(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());

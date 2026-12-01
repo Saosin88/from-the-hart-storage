@@ -1,14 +1,19 @@
 use crate::{
+    error::StorageError,
     handler::http::{
-        dto::{StorageListData, StorageListResponse, ViewLinkData},
+        dto::{FileResponse, StorageListData, StorageListResponse, ViewLinkData},
+        entitlement::StorageUser,
         error::HttpError,
     },
     service::file::list,
     state::AppState,
 };
-use aide::{axum::IntoApiResponse, transform::TransformOperation};
-use axum::extract::{Query, State};
-use axum::{extract::Path, http::StatusCode, response::IntoResponse, Json};
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -30,13 +35,15 @@ pub struct PathParams {
     pub path: Option<String>,
 }
 
-use crate::handler::http::dto::FileResponse;
-
 pub async fn handle_file_request(
     State(state): State<AppState>,
+    // The gate has already authorized this request; the extractor keeps the
+    // compile-time guarantee that the caller is authenticated (and is the hook
+    // for Phase 1 owner-matching). Business logic still routes by path today.
+    _user: StorageUser,
     Path(path_params): Path<PathParams>,
     Query(params): Query<ListParams>,
-) -> impl IntoApiResponse {
+) -> Result<Response, HttpError> {
     let repo = &state.dynamo_db_repository;
     let path = path_params.path.as_deref().unwrap_or("");
 
@@ -46,102 +53,59 @@ pub async fn handle_file_request(
 
     if path.is_empty() || path.ends_with('/') {
         // Folder Listing
-        match list::list_folder_contents(
+        let (items, next_cursor) = list::list_folder_contents(
             &path_params.user_id,
             path,
             params.limit,
             params.cursor,
             repo.as_ref(),
         )
-        .await
-        {
-            Ok((items, next_cursor)) => {
-                let response = StorageListResponse {
-                    data: StorageListData {
-                        items: items.into_iter().map(ViewLinkData::from).collect(),
-                        next_cursor,
-                    },
-                };
-                (StatusCode::OK, Json(response)).into_response()
-            }
-            Err(err) => {
-                let http_error = HttpError::from(err);
-                http_error.into_response()
-            }
-        }
+        .await?;
+
+        let response = StorageListResponse {
+            data: StorageListData {
+                items: items.into_iter().map(ViewLinkData::from).collect(),
+                next_cursor,
+            },
+        };
+        Ok((StatusCode::OK, Json(response)).into_response())
     } else {
         // File Retrieval
-        let cf_domain = match &state.cloudfront_domain {
-            Some(d) => d.clone(),
-            None => {
-                return HttpError::from(crate::error::StorageError::NotInitialized {
-                    context: "CloudFront domain not configured".into(),
-                })
-                .into_response();
+        let cf_domain = state.cloudfront_domain.as_ref().cloned().ok_or_else(|| {
+            StorageError::NotInitialized {
+                context: "CloudFront domain not configured".to_string(),
             }
-        };
-        match crate::service::file::get::get_file(&path_params.user_id, path, repo.as_ref()).await {
-            Ok(Some(file)) => {
+        })?;
+
+        match crate::service::file::get::get_file(&path_params.user_id, path, repo.as_ref()).await?
+        {
+            Some(file) => {
                 let response = FileResponse::from_file(file, &cf_domain);
-                (StatusCode::OK, Json(response)).into_response()
+                Ok((StatusCode::OK, Json(response)).into_response())
             }
-            Ok(None) => {
-                // File not found. Since strict strategy, we return 404.
-                // We don't fall back to folder listing.
-                (
-                    StatusCode::NOT_FOUND,
-                    Json(crate::handler::http::error::HttpErrorResponse {
-                        error: crate::handler::http::error::ErrorData {
-                            code: "not_found".to_string(),
-                            message: "File not found".to_string(),
-                            details: None,
-                        },
-                    }),
-                )
-                    .into_response()
-            }
-            Err(err) => {
-                let http_error = HttpError::from(err);
-                http_error.into_response()
+            None => {
+                // File not found. Since strict strategy, we return the canonical
+                // 404 envelope (same code/message as every other not-found path).
+                Err(StorageError::NotFound {
+                    context: "File not found".to_string(),
+                }
+                .into())
             }
         }
     }
 }
 
-pub fn handle_file_request_docs(op: TransformOperation) -> TransformOperation {
-    op.description(
-        "Get file details or list folder contents.\n\n\
-        - **Folder Listing**: Request path must end with a trailing slash (e.g., `/storage/{user_id}/foo/`). Returns a list of files and folders.\n\
-        - **File Retrieval**: Request path must NOT have a trailing slash (e.g., `/storage/{user_id}/foo`). Returns file metadata.\n\n\
-        If a folder is requested without a trailing slash, it will be treated as a file request and return 404 if no such file exists.",
-    )
-    .summary("Get file or list folder")
-    .tag("Storage")
-    .response::<200, Json<StorageListResponse>>()
-    .response::<200, Json<FileResponse>>()
-    .response::<400, Json<crate::handler::http::error::HttpErrorResponse>>()
-    .response::<404, Json<crate::handler::http::error::HttpErrorResponse>>()
-    .response::<500, Json<crate::handler::http::error::HttpErrorResponse>>()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repository::mock::{MockDynamoDbRepository, MockMetadataService};
+    use crate::repository::mock::MockDynamoDbRepository;
     use crate::state::AppState;
     use axum::http::StatusCode;
     use std::sync::Arc;
 
     fn create_test_state() -> (AppState, MockDynamoDbRepository) {
         let dynamodb_mock = MockDynamoDbRepository::new();
-        let metadata_mock = MockMetadataService::new();
-        let state = AppState::new(
-            None,
-            Arc::new(dynamodb_mock.clone()),
-            Some(Arc::new(metadata_mock)),
-            None,
-            None,
-        );
+        let state = AppState::new(Arc::new(dynamodb_mock.clone()));
         (state, dynamodb_mock)
     }
 
@@ -158,11 +122,61 @@ mod tests {
         };
         let query_params = ListParams::default();
 
-        let response = handle_file_request(State(state), Path(path_params), Query(query_params))
-            .await
-            .into_response();
+        let response = match handle_file_request(
+            State(state),
+            StorageUser("user1".into()),
+            Path(path_params),
+            Query(query_params),
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => err.into_response(),
+        };
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_file_not_found_uses_canonical_error_envelope() {
+        let (mut state, _dynamodb_mock) = create_test_state();
+        state.cloudfront_domain = Some("test.cloudfront.net".into());
+
+        let path_params = PathParams {
+            user_id: "user1".into(),
+            path: Some("test.jpg".into()),
+        };
+        let query_params = ListParams::default();
+
+        let response = match handle_file_request(
+            State(state),
+            StorageUser("user1".into()),
+            Path(path_params),
+            Query(query_params),
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => err.into_response(),
+        };
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "error": {
+                    "code": "NOT_FOUND",
+                    "message": "Resource not found",
+                    "details": null
+                }
+            })
+        );
     }
 
     #[tokio::test]
@@ -176,9 +190,14 @@ mod tests {
         };
         let query_params = ListParams::default();
 
-        let response = handle_file_request(State(state), Path(path_params), Query(query_params))
-            .await
-            .into_response();
+        let response = handle_file_request(
+            State(state),
+            StorageUser("user1".into()),
+            Path(path_params),
+            Query(query_params),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
     }

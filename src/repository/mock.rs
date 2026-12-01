@@ -1,5 +1,6 @@
 use crate::error::StorageError;
 use crate::repository::{DynamoDbRepositoryTrait, S3RepositoryTrait, SsmRepositoryTrait};
+#[cfg(feature = "sqs")]
 use crate::service::metadata::MetadataServiceTrait;
 use crate::service::models::{File, ViewLink};
 use async_trait::async_trait;
@@ -15,25 +16,15 @@ use std::sync::{Arc, Mutex};
 type FetchHeadBytesResponses = Arc<Mutex<VecDeque<Result<Vec<u8>, StorageError>>>>;
 type HeadObjectResponses = Arc<Mutex<VecDeque<Result<HeadObjectOutput, StorageError>>>>;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct MockS3Repository {
     pub strict: Arc<AtomicBool>,
     pub head_object_responses: HeadObjectResponses,
     pub fetch_head_bytes_responses: FetchHeadBytesResponses,
 }
 
-impl Default for MockS3Repository {
-    fn default() -> Self {
-        Self {
-            strict: Arc::new(AtomicBool::new(false)),
-            head_object_responses: Arc::new(Mutex::new(VecDeque::new())),
-            fetch_head_bytes_responses: Arc::new(Mutex::new(VecDeque::new())),
-        }
-    }
-}
-
 impl MockS3Repository {
-    #[must_use] 
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -42,7 +33,7 @@ impl MockS3Repository {
         self.strict.store(strict, Ordering::SeqCst);
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn with_head_object_response(
         self,
         response: Result<HeadObjectOutput, StorageError>,
@@ -54,7 +45,7 @@ impl MockS3Repository {
         self
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn with_head_object_responses(
         self,
         responses: Vec<Result<HeadObjectOutput, StorageError>>,
@@ -69,7 +60,7 @@ impl MockS3Repository {
         self
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn with_fetch_head_bytes_response(self, response: Result<Vec<u8>, StorageError>) -> Self {
         self.fetch_head_bytes_responses
             .lock()
@@ -78,7 +69,7 @@ impl MockS3Repository {
         self
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn with_fetch_head_bytes_responses(
         self,
         responses: Vec<Result<Vec<u8>, StorageError>>,
@@ -150,7 +141,7 @@ type FolderExistsResponses = Arc<Mutex<VecDeque<Result<bool, StorageError>>>>;
 type CreateFolderCall = (String, String);
 type CreateFolderResponses = Arc<Mutex<VecDeque<Result<ViewLink, StorageError>>>>;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct MockDynamoDbRepository {
     pub strict: Arc<AtomicBool>,
     pub put_file_calls: Arc<Mutex<Vec<PutFileCall>>>,
@@ -163,24 +154,8 @@ pub struct MockDynamoDbRepository {
     pub create_folder_responses: CreateFolderResponses,
 }
 
-impl Default for MockDynamoDbRepository {
-    fn default() -> Self {
-        Self {
-            strict: Arc::new(AtomicBool::new(false)),
-            put_file_calls: Arc::new(Mutex::new(Vec::new())),
-            put_file_responses: Arc::new(Mutex::new(VecDeque::new())),
-            find_view_links_responses: Arc::new(Mutex::new(VecDeque::new())),
-            get_file_responses: Arc::new(Mutex::new(VecDeque::new())),
-            folder_exists_calls: Arc::new(Mutex::new(Vec::new())),
-            folder_exists_responses: Arc::new(Mutex::new(VecDeque::new())),
-            create_folder_calls: Arc::new(Mutex::new(Vec::new())),
-            create_folder_responses: Arc::new(Mutex::new(VecDeque::new())),
-        }
-    }
-}
-
 impl MockDynamoDbRepository {
-    #[must_use] 
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -189,13 +164,13 @@ impl MockDynamoDbRepository {
         self.strict.store(strict, Ordering::SeqCst);
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn with_put_file_response(self, response: Result<(), StorageError>) -> Self {
         self.put_file_responses.lock().unwrap().push_back(response);
         self
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn with_put_file_responses(self, responses: Vec<Result<(), StorageError>>) -> Self {
         {
             let mut lock = self.put_file_responses.lock().unwrap();
@@ -207,7 +182,7 @@ impl MockDynamoDbRepository {
         self
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn with_find_view_links_response(
         self,
         response: Result<(Vec<ViewLink>, Option<String>), StorageError>,
@@ -220,7 +195,7 @@ impl MockDynamoDbRepository {
     }
 
     #[allow(clippy::type_complexity)]
-    #[must_use] 
+    #[must_use]
     pub fn with_find_view_links_responses(
         self,
         responses: Vec<Result<(Vec<ViewLink>, Option<String>), StorageError>>,
@@ -235,13 +210,13 @@ impl MockDynamoDbRepository {
         self
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn with_get_file_response(self, response: Result<Option<File>, StorageError>) -> Self {
         self.get_file_responses.lock().unwrap().push_back(response);
         self
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn with_get_file_responses(
         self,
         responses: Vec<Result<Option<File>, StorageError>>,
@@ -256,7 +231,7 @@ impl MockDynamoDbRepository {
         self
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn with_folder_exists_response(self, response: Result<bool, StorageError>) -> Self {
         self.folder_exists_responses
             .lock()
@@ -265,7 +240,7 @@ impl MockDynamoDbRepository {
         self
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn with_folder_exists_responses(self, responses: Vec<Result<bool, StorageError>>) -> Self {
         {
             let mut lock = self.folder_exists_responses.lock().unwrap();
@@ -277,7 +252,7 @@ impl MockDynamoDbRepository {
         self
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn with_create_folder_response(self, response: Result<ViewLink, StorageError>) -> Self {
         self.create_folder_responses
             .lock()
@@ -286,7 +261,7 @@ impl MockDynamoDbRepository {
         self
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn with_create_folder_responses(
         self,
         responses: Vec<Result<ViewLink, StorageError>>,
@@ -301,12 +276,12 @@ impl MockDynamoDbRepository {
         self
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn folder_exists_calls(&self) -> Vec<FolderExistsCall> {
         self.folder_exists_calls.lock().unwrap().clone()
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn create_folder_calls(&self) -> Vec<CreateFolderCall> {
         self.create_folder_calls.lock().unwrap().clone()
     }
@@ -329,7 +304,9 @@ impl DynamoDbRepositoryTrait for MockDynamoDbRepository {
             return response;
         }
         if self.strict.load(Ordering::SeqCst) {
-            panic!("MockDynamoDbRepository::put_file_and_view_links called but no responses configured");
+            panic!(
+                "MockDynamoDbRepository::put_file_and_view_links called but no responses configured"
+            );
         }
         tracing::warn!(
             "MockDynamoDbRepository::put_file_and_view_links exhausted, returning default Ok(())"
@@ -349,7 +326,9 @@ impl DynamoDbRepositoryTrait for MockDynamoDbRepository {
             return response;
         }
         if self.strict.load(Ordering::SeqCst) {
-            panic!("MockDynamoDbRepository::find_view_links_by_folder called but no responses configured");
+            panic!(
+                "MockDynamoDbRepository::find_view_links_by_folder called but no responses configured"
+            );
         }
         tracing::warn!(
             "MockDynamoDbRepository::find_view_links_by_folder exhausted, returning default empty"
@@ -410,7 +389,7 @@ impl DynamoDbRepositoryTrait for MockDynamoDbRepository {
         tracing::warn!("MockDynamoDbRepository::create_folder exhausted, returning default error");
         Err(StorageError::DynamoDb {
             context: "Mock not configured".to_string(),
-            source: anyhow::anyhow!("Mock not configured"),
+            source: Some(anyhow::anyhow!("Mock not configured")),
         })
     }
 }
@@ -419,16 +398,19 @@ impl DynamoDbRepositoryTrait for MockDynamoDbRepository {
 // MockMetadataService
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "sqs")]
 #[derive(Clone, Default)]
 pub struct MockMetadataService;
 
+#[cfg(feature = "sqs")]
 impl MockMetadataService {
-    #[must_use] 
+    #[must_use]
     pub fn new() -> Self {
         Self
     }
 }
 
+#[cfg(feature = "sqs")]
 #[async_trait]
 impl MetadataServiceTrait for MockMetadataService {
     async fn extract_metadata(&self, _head_bytes: &[u8], _file: &mut File) {}
@@ -440,25 +422,15 @@ impl MetadataServiceTrait for MockMetadataService {
 
 type GetParameterResponses = Arc<Mutex<VecDeque<Result<String, StorageError>>>>;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct MockSsmRepository {
     pub strict: Arc<AtomicBool>,
     pub get_parameter_responses: GetParameterResponses,
     pub get_parameter_calls: Arc<Mutex<Vec<(String, bool)>>>,
 }
 
-impl Default for MockSsmRepository {
-    fn default() -> Self {
-        Self {
-            strict: Arc::new(AtomicBool::new(false)),
-            get_parameter_responses: Arc::new(Mutex::new(VecDeque::new())),
-            get_parameter_calls: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-}
-
 impl MockSsmRepository {
-    #[must_use] 
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -467,7 +439,7 @@ impl MockSsmRepository {
         self.strict.store(strict, Ordering::SeqCst);
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn with_get_parameter_response(self, response: Result<String, StorageError>) -> Self {
         self.get_parameter_responses
             .lock()
@@ -476,7 +448,7 @@ impl MockSsmRepository {
         self
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn with_get_parameter_responses(
         self,
         responses: Vec<Result<String, StorageError>>,
@@ -491,7 +463,7 @@ impl MockSsmRepository {
         self
     }
 
-    #[must_use] 
+    #[must_use]
     pub fn get_parameter_calls(&self) -> Vec<(String, bool)> {
         self.get_parameter_calls.lock().unwrap().clone()
     }
@@ -519,7 +491,7 @@ impl SsmRepositoryTrait for MockSsmRepository {
         tracing::warn!("MockSsmRepository::get_parameter exhausted, returning default error");
         Err(StorageError::Ssm {
             context: "Mock SSM not configured".to_string(),
-            source: anyhow::anyhow!("Mock not configured"),
+            source: Some(anyhow::anyhow!("Mock not configured")),
         })
     }
 }

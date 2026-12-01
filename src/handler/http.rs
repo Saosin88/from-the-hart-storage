@@ -1,5 +1,6 @@
 pub mod access;
 pub mod dto;
+pub mod entitlement;
 pub mod error;
 pub mod folder;
 pub mod health;

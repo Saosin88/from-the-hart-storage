@@ -69,7 +69,7 @@ pub struct FileData {
 pub type FileResponse = DataResponse<FileData>;
 
 impl FileResponse {
-    #[must_use] 
+    #[must_use]
     pub fn from_file(model: crate::service::models::File, cloudfront_domain: &str) -> Self {
         let file_url = format!("https://{}/{}", cloudfront_domain, model.bucket_key);
 
@@ -248,10 +248,12 @@ mod tests {
 
         let response = FileResponse::from_file(file, "d123.cloudfront.net");
 
-        assert!(response
-            .data
-            .file_url
-            .starts_with("https://d123.cloudfront.net/"));
+        assert!(
+            response
+                .data
+                .file_url
+                .starts_with("https://d123.cloudfront.net/")
+        );
         assert_eq!(response.data.file_id, "sha256-hash");
         assert_eq!(response.data.file_name, "vacation.jpg");
         assert!(response.data.media_metadata.is_some());

@@ -51,7 +51,7 @@ pub async fn handle_file_created(
         .await
         .map_err(|e| StorageError::DynamoDb {
             context: "Failed to put file and view links in DynamoDB".to_string(),
-            source: e.into(),
+            source: Some(e.into()),
         })?;
 
     info!("File processed successfully");
@@ -239,7 +239,7 @@ mod tests {
         let dynamodb_mock =
             MockDynamoDbRepository::new().with_put_file_response(Err(StorageError::DynamoDb {
                 context: "fail".into(),
-                source: anyhow::anyhow!("fail"),
+                source: Some(anyhow::anyhow!("fail")),
             }));
 
         let metadata_mock = MockMetadataService;

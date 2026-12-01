@@ -1,10 +1,10 @@
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{Duration, Utc};
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::{
+    RsaPrivateKey,
     pkcs1v15::SigningKey,
     signature::{SignatureEncoding, Signer},
-    RsaPrivateKey,
 };
 use sha1::Sha1;
 use std::sync::Arc;

@@ -42,7 +42,7 @@ mod tests {
         let mock_repo = MockDynamoDbRepository::new();
         let mock_repo = mock_repo.with_get_file_response(Err(StorageError::DynamoDb {
             context: "Error".into(),
-            source: anyhow::anyhow!("Error"),
+            source: Some(anyhow::anyhow!("Error")),
         }));
 
         let result = get_file("user", "file.txt", &mock_repo).await;

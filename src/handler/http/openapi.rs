@@ -143,6 +143,14 @@ pub fn create_api_docs(api: TransformOpenApi) -> TransformOpenApi {
                             ReferenceOr::Item(error_response("Invalid request parameters")),
                         ),
                         (
+                            StatusCode::Code(401),
+                            ReferenceOr::Item(error_response("Invalid or missing authentication token")),
+                        ),
+                        (
+                            StatusCode::Code(403),
+                            ReferenceOr::Item(error_response("Missing required entitlement")),
+                        ),
+                        (
                             StatusCode::Code(404),
                             ReferenceOr::Item(error_response("File not found")),
                         ),

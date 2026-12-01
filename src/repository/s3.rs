@@ -1,6 +1,6 @@
 use crate::error::StorageError;
 
-use aws_sdk_s3::{operation::head_object::HeadObjectOutput, Client};
+use aws_sdk_s3::{Client, operation::head_object::HeadObjectOutput};
 use std::sync::Arc;
 
 pub struct S3Repository {

@@ -1,6 +1,6 @@
 use aws_sdk_dynamodb::{
-    types::{Put, TransactWriteItem},
     Client,
+    types::{Put, TransactWriteItem},
 };
 use base64::Engine;
 
@@ -48,7 +48,7 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
             .build()
             .map_err(|e| StorageError::DynamoDb {
                 context: "Failed to build Put for file".to_string(),
-                source: e.into(),
+                source: Some(e.into()),
             })?;
 
         let mut transact_items = vec![TransactWriteItem::builder().put(put_file).build()];
@@ -62,7 +62,7 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
 
             let put_view = put_builder.build().map_err(|e| StorageError::DynamoDb {
                 context: "Failed to build Put for view link".to_string(),
-                source: e.into(),
+                source: Some(e.into()),
             })?;
 
             transact_items.push(TransactWriteItem::builder().put(put_view).build());
@@ -83,7 +83,7 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
                             "Failed to execute DynamoDB transaction for batch (size: {})",
                             batch.len()
                         ),
-                        source: e.into(),
+                        source: Some(e.into()),
                     });
                 }
             }
@@ -111,26 +111,27 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
             .scan_index_forward(false)
             .limit(limit);
 
-        if let Some(cursor_str) = cursor && !cursor_str.is_empty() {
+        if let Some(cursor_str) = cursor
+            && !cursor_str.is_empty()
+        {
             let decoded_bytes = base64::prelude::BASE64_STANDARD
                 .decode(cursor_str)
-                    .map_err(|e| StorageError::InvalidRequest {
-                        context: "Invalid cursor format".to_string(),
-                        source: e.into(),
-                    })?;
-
-            let json: serde_json::Value =
-                serde_json::from_slice(&decoded_bytes).map_err(|e| {
-                    StorageError::InvalidRequest {
-                        context: "Invalid cursor JSON".to_string(),
-                        source: e.into(),
-                    }
+                .map_err(|e| StorageError::InvalidRequest {
+                    context: "Invalid cursor format".to_string(),
+                    source: Some(e.into()),
                 })?;
+
+            let json: serde_json::Value = serde_json::from_slice(&decoded_bytes).map_err(|e| {
+                StorageError::InvalidRequest {
+                    context: "Invalid cursor JSON".to_string(),
+                    source: Some(e.into()),
+                }
+            })?;
 
             let last_evaluated_key = super::utils::json_to_dynamo_key(&json).map_err(|e| {
                 StorageError::InvalidRequest {
                     context: "Invalid cursor data".to_string(),
-                    source: e,
+                    source: Some(e),
                 }
             })?;
 
@@ -139,7 +140,7 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
 
         let output = query.send().await.map_err(|e| StorageError::DynamoDb {
             context: "Failed to query view links".to_string(),
-            source: e.into(),
+            source: Some(e.into()),
         })?;
 
         let items = output.items.unwrap_or_default();
@@ -182,7 +183,7 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
             .await
             .map_err(|e| StorageError::DynamoDb {
                 context: "Failed to get file".to_string(),
-                source: e.into(),
+                source: Some(e.into()),
             })?;
 
         if let Some(item) = output.item {
@@ -218,7 +219,7 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
             .await
             .map_err(|e| StorageError::DynamoDb {
                 context: "Failed to check folder existence".to_string(),
-                source: e.into(),
+                source: Some(e.into()),
             })?;
 
         Ok(output.items.is_some_and(|items| !items.is_empty()))
@@ -257,7 +258,7 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
             .await
             .map_err(|e| StorageError::DynamoDb {
                 context: "Failed to create folder".to_string(),
-                source: e.into(),
+                source: Some(e.into()),
             })?;
 
         Ok(view_link)
@@ -267,8 +268,8 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repository::mock::MockDynamoDbRepository;
     use crate::repository::DynamoDbRepositoryTrait;
+    use crate::repository::mock::MockDynamoDbRepository;
     use crate::service::models::ResourceId;
 
     #[tokio::test]
@@ -304,7 +305,7 @@ mod tests {
         let mock_repo = MockDynamoDbRepository::new().with_folder_exists_response(Err(
             StorageError::DynamoDb {
                 context: "Query failed".to_string(),
-                source: anyhow::anyhow!("Test error"),
+                source: Some(anyhow::anyhow!("Test error")),
             },
         ));
 
@@ -383,7 +384,7 @@ mod tests {
         let mock_repo = MockDynamoDbRepository::new().with_create_folder_response(Err(
             StorageError::DynamoDb {
                 context: "PutItem failed".to_string(),
-                source: anyhow::anyhow!("Test error"),
+                source: Some(anyhow::anyhow!("Test error")),
             },
         ));
 

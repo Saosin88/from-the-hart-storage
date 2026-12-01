@@ -1,8 +1,8 @@
 use crate::error::StorageError;
 use axum::{
+    Json,
     http::StatusCode,
     response::{IntoResponse, Response},
-    Json,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,7 @@ pub struct HttpError {
 }
 
 impl HttpError {
-    #[must_use] 
+    #[must_use]
     pub fn new(status: StatusCode, code: String, message: String, details: Option<String>) -> Self {
         Self {
             status,
@@ -45,6 +45,26 @@ impl HttpError {
             },
         }
     }
+
+    #[must_use]
+    pub fn unauthorized() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED".to_string(),
+            "Invalid or missing authentication token".to_string(),
+            None,
+        )
+    }
+
+    #[must_use]
+    pub fn forbidden() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "FORBIDDEN".to_string(),
+            "Forbidden".to_string(),
+            None,
+        )
+    }
 }
 
 impl IntoResponse for HttpError {
@@ -53,11 +73,30 @@ impl IntoResponse for HttpError {
     }
 }
 
+/// Allows `Result<Response, HttpError>` handlers to register with `aide`'s
+/// `api_route`. Empty — 4xx/5xx responses are documented per-route, not inferred.
+impl aide::OperationOutput for HttpError {
+    type Inner = Self;
+}
+
+/// Choose a log level for a mapped HTTP status: client errors are `WARN`,
+/// server errors are `ERROR`.
+#[must_use]
+fn log_level_for_status(status: StatusCode) -> tracing::Level {
+    if status.is_server_error() {
+        tracing::Level::ERROR
+    } else {
+        tracing::Level::WARN
+    }
+}
+
 impl From<StorageError> for HttpError {
     fn from(err: StorageError) -> Self {
-        tracing::error!(error = ?err, "Request failed with storage error");
+        // Capture the sanitized Debug output (thiserror Display + context) before
+        // `err` is consumed by the match below.
+        let error_context = format!("{err:?}");
 
-        match err {
+        let http = match err {
             StorageError::NotInitialized { .. } => HttpError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "SERVICE_UNAVAILABLE".to_string(),
@@ -88,12 +127,8 @@ impl From<StorageError> for HttpError {
                 "Invalid request parameters".to_string(),
                 None,
             ),
-            StorageError::JwtParse { .. } => HttpError::new(
-                StatusCode::UNAUTHORIZED,
-                "UNAUTHORIZED".to_string(),
-                "Invalid or missing authentication token".to_string(),
-                None,
-            ),
+            StorageError::JwtParse { .. } => HttpError::unauthorized(),
+            StorageError::Forbidden { .. } => HttpError::forbidden(),
             StorageError::CloudFrontSigning { .. } => HttpError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "INTERNAL_ERROR".to_string(),
@@ -106,17 +141,29 @@ impl From<StorageError> for HttpError {
                 "Configuration error".to_string(),
                 None,
             ),
-            // Catch-all for internal errors (500) - Include sanitized context for diagnostics
+            StorageError::Internal { .. }
+            | StorageError::S3 { .. }
+            | StorageError::DynamoDb { .. }
+            | StorageError::Metadata { .. }
+            | StorageError::Time { .. }
+            | StorageError::Serialization { .. } => HttpError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR".to_string(),
+                "An unexpected error occurred".to_string(),
+                None,
+            ),
+        };
+
+        match log_level_for_status(http.status) {
+            tracing::Level::ERROR => {
+                tracing::error!(error = %error_context, "Request failed with storage error");
+            }
             _ => {
-                let context = err.to_string(); // sanitized by thiserror Display impl
-                HttpError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "INTERNAL_ERROR".to_string(),
-                    "An unexpected error occurred".to_string(),
-                    Some(context),
-                )
+                tracing::warn!(error = %error_context, "Request rejected");
             }
         }
+
+        http
     }
 }
 
@@ -149,7 +196,7 @@ mod tests {
     fn test_invalid_request_to_http_error() {
         let err = StorageError::InvalidRequest {
             context: "x".into(),
-            source: anyhow::anyhow!("bad param"),
+            source: Some(anyhow::anyhow!("bad param")),
         };
         let http: HttpError = HttpError::from(err);
         assert_eq!(http.status, StatusCode::BAD_REQUEST);
@@ -157,10 +204,36 @@ mod tests {
     }
 
     #[test]
+    fn test_forbidden_to_http_error() {
+        let err = StorageError::Forbidden {
+            context: "Missing required entitlement: storage".into(),
+        };
+        let http: HttpError = HttpError::from(err);
+
+        assert_eq!(http.status, StatusCode::FORBIDDEN);
+        assert_eq!(http.response.error.code, "FORBIDDEN");
+        assert_eq!(http.response.error.message, "Forbidden");
+        assert_eq!(http.response.error.details, None);
+
+        // Exact wire contract — an omitted `details` field would break the website contract.
+        let body = serde_json::to_string(&http.response).unwrap();
+        assert_eq!(
+            body,
+            r#"{"error":{"code":"FORBIDDEN","message":"Forbidden","details":null}}"#
+        );
+
+        // The internal context must never leak to the client (NFR-04).
+        assert!(
+            !body.contains("storage"),
+            "context leaked into response: {body}"
+        );
+    }
+
+    #[test]
     fn test_jwt_parse_to_http_error() {
         let err = StorageError::JwtParse {
             context: "x".into(),
-            source: anyhow::anyhow!("bad token"),
+            source: Some(anyhow::anyhow!("bad token")),
         };
         let http: HttpError = HttpError::from(err);
         assert_eq!(http.status, StatusCode::UNAUTHORIZED);
@@ -168,8 +241,9 @@ mod tests {
     }
 
     #[test]
-    fn test_internal_errors_to_http_error() {
-        // Test several internal errors all map to 500/INTERNAL_ERROR
+    fn test_internal_errors_map_to_500_without_details_leak() {
+        // Every internal (server-side) variant maps to 500/INTERNAL_ERROR and
+        // MUST NOT leak its internal `context` to the client.
         let cases: Vec<StorageError> = vec![
             StorageError::Internal {
                 context: "oops".into(),
@@ -181,11 +255,18 @@ mod tests {
             },
             StorageError::DynamoDb {
                 context: "ddb failed".into(),
-                source: anyhow::anyhow!("ddb error"),
+                source: Some(anyhow::anyhow!("ddb error")),
             },
             StorageError::Metadata {
                 context: "meta failed".into(),
                 source: None,
+            },
+            StorageError::Time {
+                context: "clock failed".into(),
+            },
+            StorageError::Serialization {
+                context: "ser failed".into(),
+                source: anyhow::anyhow!("serde error"),
             },
         ];
 
@@ -194,18 +275,39 @@ mod tests {
             assert_eq!(
                 http.status,
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Expected 500 for {:?}",
+                "expected 500 for {:?}",
                 http.response.error.code
             );
             assert_eq!(http.response.error.code, "INTERNAL_ERROR");
-            assert!(
-                http.response.error.details.is_some(),
-                "Expected details for Internal errors"
-            );
-            assert!(
-                !http.response.error.details.as_ref().unwrap().is_empty(),
-                "Expected non-empty details"
-            );
+            assert_eq!(http.response.error.details, None, "details must not leak");
         }
+    }
+
+    #[test]
+    fn test_log_level_for_status() {
+        assert_eq!(
+            log_level_for_status(StatusCode::BAD_REQUEST),
+            tracing::Level::WARN
+        );
+        assert_eq!(
+            log_level_for_status(StatusCode::UNAUTHORIZED),
+            tracing::Level::WARN
+        );
+        assert_eq!(
+            log_level_for_status(StatusCode::FORBIDDEN),
+            tracing::Level::WARN
+        );
+        assert_eq!(
+            log_level_for_status(StatusCode::NOT_FOUND),
+            tracing::Level::WARN
+        );
+        assert_eq!(
+            log_level_for_status(StatusCode::INTERNAL_SERVER_ERROR),
+            tracing::Level::ERROR
+        );
+        assert_eq!(
+            log_level_for_status(StatusCode::SERVICE_UNAVAILABLE),
+            tracing::Level::ERROR
+        );
     }
 }

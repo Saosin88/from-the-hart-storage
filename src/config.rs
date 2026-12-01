@@ -1,18 +1,11 @@
 use serde::Deserialize;
 use std::env;
-use std::fmt;
 use std::sync::OnceLock;
+use thiserror::Error;
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
+#[error("{0}")]
 pub struct ConfigLoadError(pub String);
-
-impl fmt::Display for ConfigLoadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for ConfigLoadError {}
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct ServerConfig {

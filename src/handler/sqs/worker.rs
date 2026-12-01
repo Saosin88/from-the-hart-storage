@@ -210,13 +210,8 @@ mod tests {
             .with_head_object_response(Ok(HeadObjectOutput::builder().build()))
             .with_fetch_head_bytes_response(Ok(vec![]));
 
-        let state = AppState::new(
-            Some(Arc::new(s3_mock)),
-            Arc::new(dynamodb_mock.clone()),
-            Some(Arc::new(metadata_mock)),
-            None,
-            None,
-        );
+        let state = AppState::new(Arc::new(dynamodb_mock.clone()))
+            .with_sqs(Some(Arc::new(s3_mock)), Some(Arc::new(metadata_mock)));
 
         let result = handle_sqs_event(event, &state).await;
 

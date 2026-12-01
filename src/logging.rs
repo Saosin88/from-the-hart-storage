@@ -1,8 +1,7 @@
-use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 pub fn init_logging() {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     tracing_subscriber::registry()
         .with(
@@ -34,16 +33,10 @@ pub fn init_logging() {
             .map(|l| format!("{}:{}", l.file(), l.line()))
             .unwrap_or_else(|| "unknown".to_string());
 
-        eprintln!(
-            "{{\"level\":\"ERROR\",\"panic\":\"{}\",\"location\":\"{}\"}}",
-            payload.replace('"', "\\\""),
-            location
-        );
-
         tracing::error!(
             panic = %payload,
             location = %location,
-            "PANIC: Application panicked"
+            "Application panicked"
         );
     }));
 }

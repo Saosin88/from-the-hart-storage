@@ -27,7 +27,9 @@ impl ImageMetadataExtractor {
             if let Some(date_str) = exif_tags.get(*date_tag) {
                 let offset = exif_tags.get(*offset_tag).map(String::as_str);
 
-                if let Some(timestamp) = time::parse_media_datetime_with_offset(date_str, offset, None) {
+                if let Some(timestamp) =
+                    time::parse_media_datetime_with_offset(date_str, offset, None)
+                {
                     return Some(timestamp);
                 }
             }

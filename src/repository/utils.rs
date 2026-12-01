@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use crate::service::models::{File, ViewLink};
 
-#[must_use] 
+#[must_use]
 pub fn view_link_to_dynamo_item(view_link: &ViewLink) -> HashMap<String, AttributeValue> {
     let mut item = HashMap::new();
 
@@ -87,7 +87,7 @@ pub fn view_link_to_dynamo_item(view_link: &ViewLink) -> HashMap<String, Attribu
     item
 }
 
-#[must_use] 
+#[must_use]
 pub fn file_to_dynamo_item(file: &File) -> HashMap<String, AttributeValue> {
     let mut item = HashMap::new();
 
@@ -166,7 +166,7 @@ pub fn dynamo_item_to_view_link(
         .and_then(|s| s.strip_prefix("USER#"))
         .ok_or_else(|| crate::error::StorageError::DynamoDb {
             context: "Missing or invalid PK".to_string(),
-            source: anyhow::anyhow!("Missing PK"),
+            source: None,
         })?
         .to_string();
 
@@ -175,7 +175,7 @@ pub fn dynamo_item_to_view_link(
         .and_then(|v| v.as_s().ok())
         .ok_or_else(|| crate::error::StorageError::DynamoDb {
             context: "Missing resource_id".to_string(),
-            source: anyhow::anyhow!("Missing resource_id"),
+            source: None,
         })?
         .to_string();
 
@@ -184,7 +184,7 @@ pub fn dynamo_item_to_view_link(
         .and_then(|v| v.as_s().ok())
         .ok_or_else(|| crate::error::StorageError::DynamoDb {
             context: "Missing owner_id".to_string(),
-            source: anyhow::anyhow!("Missing owner_id"),
+            source: None,
         })?
         .to_string();
 
@@ -193,7 +193,7 @@ pub fn dynamo_item_to_view_link(
         .and_then(|v| v.as_s().ok())
         .ok_or_else(|| crate::error::StorageError::DynamoDb {
             context: "Missing grant_id".to_string(),
-            source: anyhow::anyhow!("Missing grant_id"),
+            source: None,
         })?
         .to_string();
 
@@ -256,7 +256,7 @@ pub fn dynamo_item_to_view_link(
     })
 }
 
-#[must_use] 
+#[must_use]
 pub fn dynamo_key_to_json(key: &HashMap<String, AttributeValue>) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     for (k, v) in key {
@@ -330,7 +330,7 @@ pub fn dynamo_item_to_file(
         .and_then(|v| v.as_s().ok())
         .ok_or_else(|| crate::error::StorageError::DynamoDb {
             context: "Missing bucket_key".to_string(),
-            source: anyhow::anyhow!("Missing bucket_key"),
+            source: None,
         })?
         .to_string();
 
@@ -339,7 +339,7 @@ pub fn dynamo_item_to_file(
         .and_then(|v| v.as_s().ok())
         .ok_or_else(|| crate::error::StorageError::DynamoDb {
             context: "Missing bucket".to_string(),
-            source: anyhow::anyhow!("Missing bucket"),
+            source: None,
         })?
         .to_string();
 
@@ -348,7 +348,7 @@ pub fn dynamo_item_to_file(
         .and_then(|v| v.as_s().ok())
         .ok_or_else(|| crate::error::StorageError::DynamoDb {
             context: "Missing owner_id".to_string(),
-            source: anyhow::anyhow!("Missing owner_id"),
+            source: None,
         })?
         .to_string();
 
@@ -357,7 +357,7 @@ pub fn dynamo_item_to_file(
         .and_then(|v| v.as_s().ok())
         .ok_or_else(|| crate::error::StorageError::DynamoDb {
             context: "Missing resource_id".to_string(),
-            source: anyhow::anyhow!("Missing resource_id"),
+            source: None,
         })?
         .to_string();
 
@@ -366,7 +366,7 @@ pub fn dynamo_item_to_file(
         .and_then(|v| v.as_s().ok())
         .ok_or_else(|| crate::error::StorageError::DynamoDb {
             context: "Missing file_name".to_string(),
-            source: anyhow::anyhow!("Missing file_name"),
+            source: None,
         })?
         .to_string();
 
@@ -375,7 +375,7 @@ pub fn dynamo_item_to_file(
         .and_then(|v| v.as_s().ok())
         .ok_or_else(|| crate::error::StorageError::DynamoDb {
             context: "Missing file_path".to_string(),
-            source: anyhow::anyhow!("Missing file_path"),
+            source: None,
         })?
         .to_string();
 

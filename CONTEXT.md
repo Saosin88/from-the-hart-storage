@@ -47,6 +47,15 @@ A tagged union identifying either a **File** or a **Folder**. The domain-level t
 
 ## Access
 
+### Entitlement
+
+A **Principal**-level (global) capability string (e.g. `"storage"`) carried as the top-level `entitlements: string[]` claim in the JWT. Free-form and orthogonal to **Identity** roles — **Storage** enforces only the exact string `"storage"` (case-sensitive, no substring or prefix matching), so any other value is inert.
+
+- _Avoid:_ "permission", "feature flag" (an entitlement is a granted capability, not a toggle)
+- _Relationships:_ An **Entitlement** belongs to exactly one **Principal**, never to an **Identity**.
+  Granted and revoked by an **Admin** via the **Auth Service**; the claim is absent when the Principal holds none (absent == empty).
+  **Storage access:** every protected endpoint — `GET /storage/access`, `POST /storage/folders`, and all `GET /storage/{user_id}*` file/folder routes — requires the `"storage"` entitlement and fails closed with `403 FORBIDDEN` when it is missing. `GET /storage/health` and `GET /storage/documentation*` are public and require no token.
+
 ### Signed Access
 
 Time-limited access to files in a user's directory, granted through a signed capability.
