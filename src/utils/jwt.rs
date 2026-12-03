@@ -1,15 +1,7 @@
-//! JWT utility for extracting user identity from pre-verified tokens.
+//! JWT claims extraction from gateway-verified tokens.
 //!
-//! **Security Note:** This service uses `jsonwebtoken::dangerous::insecure_decode`
-//! to extract the `user_id` claim WITHOUT verifying the JWT signature. This is
-//! intentional and safe because:
-//!
-//! 1. The Cloudflare Worker API Gateway (the sole entry point) validates all JWT
-//!    signatures BEFORE forwarding requests to this service.
-//! 2. This service is not publicly accessible — all traffic flows through the gateway.
-//! 3. Signature verification here would be redundant and add latency.
-//!
-//! If this service is ever exposed directly, signature verification MUST be added.
+//! Parse-only (`insecure_decode`): the API Gateway verifies signatures upstream.
+//! If this service is ever exposed directly, add verification.
 
 use jsonwebtoken::dangerous::insecure_decode;
 use serde::{Deserialize, Serialize};
@@ -21,20 +13,11 @@ pub struct Claims {
     pub user_id: String,
     pub exp: Option<i64>,
     pub iat: Option<i64>,
-    /// Principal-level capabilities (e.g. `["storage"]`). Absent when the
-    /// Principal holds none, per the frozen JWT contract — absent == empty.
+    /// Principal-level capabilities (e.g. `["storage"]`). Absent == empty.
     pub entitlements: Option<Vec<String>>,
 }
 
-/// Decode the JWT payload from an authorization header into [`Claims`].
-///
-/// Parse-only: the signature is verified by the Cloudflare Worker API Gateway
-/// before the request reaches this service (see the module-level security note).
-///
-/// # Errors
-///
-/// Returns [`StorageError::JwtParse`] if the header lacks a `Bearer ` prefix or
-/// the payload cannot be decoded.
+/// Decode an authorization header into [`Claims`]. Parse-only — signature verified by the gateway.
 pub fn extract_claims_from_jwt(auth_header: &str) -> Result<Claims, StorageError> {
     let token = auth_header
         .strip_prefix("Bearer ")
@@ -43,7 +26,7 @@ pub fn extract_claims_from_jwt(auth_header: &str) -> Result<Claims, StorageError
             source: None,
         })?;
 
-    // SAFETY: token signature verified by Cloudflare Worker API Gateway before reaching this service
+    // gateway verified the signature upstream
     let token_data = insecure_decode::<Claims>(token).map_err(|e| StorageError::JwtParse {
         context: "Failed to decode JWT".to_string(),
         source: Some(anyhow::Error::new(e)),

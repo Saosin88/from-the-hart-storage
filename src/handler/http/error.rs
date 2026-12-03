@@ -73,14 +73,12 @@ impl IntoResponse for HttpError {
     }
 }
 
-/// Allows `Result<Response, HttpError>` handlers to register with `aide`'s
-/// `api_route`. Empty — 4xx/5xx responses are documented per-route, not inferred.
+/// Required for `Result<Response, HttpError>` handlers to register with `aide`.
 impl aide::OperationOutput for HttpError {
     type Inner = Self;
 }
 
-/// Choose a log level for a mapped HTTP status: client errors are `WARN`,
-/// server errors are `ERROR`.
+/// Log level by status: 4xx → WARN, 5xx → ERROR.
 #[must_use]
 fn log_level_for_status(status: StatusCode) -> tracing::Level {
     if status.is_server_error() {
@@ -92,8 +90,7 @@ fn log_level_for_status(status: StatusCode) -> tracing::Level {
 
 impl From<StorageError> for HttpError {
     fn from(err: StorageError) -> Self {
-        // Capture the sanitized Debug output (thiserror Display + context) before
-        // `err` is consumed by the match below.
+        // sanitized Debug captured before `err` is consumed below
         let error_context = format!("{err:?}");
 
         let http = match err {
@@ -215,14 +212,14 @@ mod tests {
         assert_eq!(http.response.error.message, "Forbidden");
         assert_eq!(http.response.error.details, None);
 
-        // Exact wire contract — an omitted `details` field would break the website contract.
+        // exact wire contract — omitted `details` would break the website
         let body = serde_json::to_string(&http.response).unwrap();
         assert_eq!(
             body,
             r#"{"error":{"code":"FORBIDDEN","message":"Forbidden","details":null}}"#
         );
 
-        // The internal context must never leak to the client (NFR-04).
+        // internal context must never leak to the client
         assert!(
             !body.contains("storage"),
             "context leaked into response: {body}"
@@ -242,8 +239,7 @@ mod tests {
 
     #[test]
     fn test_internal_errors_map_to_500_without_details_leak() {
-        // Every internal (server-side) variant maps to 500/INTERNAL_ERROR and
-        // MUST NOT leak its internal `context` to the client.
+        // every internal variant maps to 500; context must not leak
         let cases: Vec<StorageError> = vec![
             StorageError::Internal {
                 context: "oops".into(),

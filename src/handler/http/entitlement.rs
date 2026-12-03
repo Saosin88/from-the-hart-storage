@@ -1,9 +1,5 @@
-//! Entitlement gate: the authoritative, fail-closed authorization boundary for
-//! every protected Storage route.
-//!
-//! [`entitlement_gate`] decodes the JWT once, checks the `"storage"` entitlement,
-//! and hands the decoded [`Claims`] to handlers through request extensions.
-//! [`StorageUser`] reads that extension back, so handlers never re-decode.
+//! Fail-closed `"storage"` entitlement gate for protected routes.
+//! Decodes the JWT once and hands [`Claims`] to handlers via request extensions.
 
 use crate::{
     handler::http::error::HttpError,
@@ -19,15 +15,8 @@ use axum::{
 /// The header in which the gateway forwards the end-user JWT.
 pub const AUTHORIZATION_HEADER: &str = "X-From-The-Hart-Authorization";
 
-/// The gate. Applied via `route_layer` to the protected sub-router only.
-///
-/// Fails closed: a missing header, an undecodable token, or the absence of the
-/// `"storage"` entitlement all short-circuit before the handler runs.
-///
-/// # Errors
-///
-/// Returns `401` if the header is missing or the token cannot be decoded, and
-/// `403` if the entitlement is missing.
+/// Fail-closed gate (route_layer on protected sub-router): missing header/bad
+/// token → 401, no `"storage"` entitlement → 403.
 pub async fn entitlement_gate(mut request: Request, next: Next) -> Result<Response, HttpError> {
     let header = request
         .headers()
@@ -68,9 +57,7 @@ impl<S: Send + Sync> FromRequestParts<S> for StorageUser {
     }
 }
 
-/// Allows `StorageUser` to appear in `aide`'s `api_route` handlers.
-/// Documentation for it is intentionally empty — the 401/403 responses are
-/// documented per-route.
+// Required for `StorageUser` to be used in `api_route` handlers.
 impl aide::OperationInput for StorageUser {}
 
 #[cfg(test)]

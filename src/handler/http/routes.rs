@@ -15,9 +15,7 @@ use axum::{Extension, Json, Router, middleware, response::IntoResponse};
 pub fn configure_routes(state: AppState) -> Router {
     let mut api = OpenApi::default();
 
-    // Protected surface: every route requires the "storage" entitlement (fail closed).
-    // `route_layer` applies the gate only to routes registered here, so unmatched
-    // paths still 404 and the public routes below stay outside the gate.
+    // Protected: every route here requires the "storage" entitlement; unmatched paths 404, public routes stay outside.
     let protected_router = ApiRouter::new()
         .api_route(
             "/access",
@@ -91,8 +89,7 @@ mod tests {
         AppState::new(Arc::new(MockDynamoDbRepository::new()))
     }
 
-    /// State whose repository panics on any unexpected call — proves a denied
-    /// request never reached business logic.
+    /// Repository that panics on any call — proves a denied request never reached business logic.
     fn create_strict_state(repo: MockDynamoDbRepository) -> AppState {
         repo.set_strict_mode(true);
         AppState::new(Arc::new(repo))
@@ -161,8 +158,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_access_entitled_token_reaches_business_logic() {
-        // No CloudFront signer configured → handler returns 503 once it runs,
-        // proving the gate let the request through.
+        // no signer → 503 once handler runs = gate let it through
         let server = TestServer::new(configure_routes(create_strict_state(
             MockDynamoDbRepository::new(),
         )));
@@ -221,8 +217,7 @@ mod tests {
             MockDynamoDbRepository::new(),
         )));
 
-        // `/storage` matches no route, so `route_layer` never runs for it — a
-        // missing credential yields 404 here, not 401/403.
+        // /storage matches no route → gate never runs → 404 (not 401/403)
         let response = server.get("/storage").await;
 
         assert_eq!(response.status_code(), StatusCode::NOT_FOUND);
@@ -230,8 +225,7 @@ mod tests {
 
     // ---- T006: full gate matrix across the protected surface ----
 
-    /// Entitlement payloads that must be denied (403), allowed, or rejected as
-    /// undecodable (401).
+    /// Entitlement payloads: denied (403) / allowed / undecodable (401).
     fn gate_matrix() -> Vec<(serde_json::Value, StatusCode)> {
         vec![
             // fail closed: absent, empty, other, near-miss, case-mismatch, whitespace
@@ -279,8 +273,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_gate_matrix_on_access_route() {
-        // Strict mocks: any business-logic call panics, and `/access` has no
-        // signer configured, so a passing gate yields 503.
+        // strict mocks panic on any business call; no signer → 503 = gate passed
         let server = TestServer::new(configure_routes(create_strict_state(
             MockDynamoDbRepository::new(),
         )));
