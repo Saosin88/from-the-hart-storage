@@ -22,19 +22,20 @@ pub trait DynamoDbRepositoryTrait: Send + Sync {
 
     async fn find_view_links_by_folder(
         &self,
-        user_id: &str,
+        owner_id: &str,
         folder_path: &str,
         limit: i32,
         cursor: Option<String>,
     ) -> Result<(Vec<ViewLink>, Option<String>), StorageError>;
 
-    async fn get_file(&self, user_id: &str, file_path: &str) -> Result<Option<File>, StorageError>;
+    async fn get_file(&self, owner_id: &str, file_path: &str)
+    -> Result<Option<File>, StorageError>;
 
-    async fn folder_exists(&self, user_id: &str, folder_path: &str) -> Result<bool, StorageError>;
+    async fn folder_exists(&self, owner_id: &str, folder_path: &str) -> Result<bool, StorageError>;
 
     async fn create_folder(
         &self,
-        user_id: &str,
+        owner_id: &str,
         folder_path: &str,
     ) -> Result<ViewLink, StorageError>;
 }

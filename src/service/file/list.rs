@@ -1,7 +1,7 @@
 use crate::{error::StorageError, repository::DynamoDbRepositoryTrait, service::models::ViewLink};
 
 pub async fn list_folder_contents(
-    user_id: &str,
+    owner_id: &str,
     path: &str,
     limit: i32,
     cursor: Option<String>,
@@ -16,7 +16,7 @@ pub async fn list_folder_contents(
     };
 
     dynamo_db_repository
-        .find_view_links_by_folder(user_id, &folder_path, limit, cursor)
+        .find_view_links_by_folder(owner_id, &folder_path, limit, cursor)
         .await
 }
 

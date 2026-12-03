@@ -92,14 +92,15 @@ impl CloudFrontSigner {
         }
     }
 
-    pub fn sign_user_directory(&self, user_id: &str) -> Result<SignedAccess, StorageError> {
+    /// Sign the acting Identity's directory: `https://{domain}/{owner_id}/*`.
+    pub fn sign_owner_directory(&self, owner_id: &str) -> Result<SignedAccess, StorageError> {
         let expiration = Utc::now() + Duration::hours(1);
         let expiration_epoch = expiration.timestamp();
 
         let resource_pattern = format!(
             "https://{}{}/*",
             self.domain,
-            Self::ensure_leading_slash(user_id)
+            Self::ensure_leading_slash(owner_id)
         );
 
         let custom_policy = format!(
@@ -128,11 +129,11 @@ impl CloudFrontSigner {
         })
     }
 
-    fn ensure_leading_slash(user_id: &str) -> String {
-        if user_id.starts_with('/') {
-            user_id.to_string()
+    fn ensure_leading_slash(owner_id: &str) -> String {
+        if owner_id.starts_with('/') {
+            owner_id.to_string()
         } else {
-            format!("/{}", user_id)
+            format!("/{}", owner_id)
         }
     }
 
@@ -146,10 +147,10 @@ impl CloudFrontSigner {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    const VALID_TEST_KEY: &str = "-----BEGIN RSA PRIVATE KEY-----
+    pub(crate) const VALID_TEST_KEY: &str = "-----BEGIN RSA PRIVATE KEY-----
 MIIEowIBAAKCAQEA18of7JuLeuvtlt/UHE+6sEZy5LKivMO9bNx0kPYzrzP+tQ8l
 MyMMwnTeph5o9Czedfa9c8QLn2UkEYvt6pRni7AhAFVZdArSbJy8CTz5HNZtC5SW
 Cb8ZdvQuWAXaQ4FctUCjdexCzfMRVWl6YxArgkuI9KKcH0CoJvqOxeRuVp6Vc1EM
@@ -189,12 +190,12 @@ r8su2oorFXPtUXJUxWtqNGVTVYxznN7rCe+SK5gdJKW7aSNjSEFT
     #[test]
     fn test_ensure_leading_slash() {
         assert_eq!(
-            CloudFrontSigner::ensure_leading_slash("user123"),
-            "/user123"
+            CloudFrontSigner::ensure_leading_slash(IDENTITY),
+            format!("/{IDENTITY}")
         );
         assert_eq!(
-            CloudFrontSigner::ensure_leading_slash("/user123"),
-            "/user123"
+            CloudFrontSigner::ensure_leading_slash(&format!("/{IDENTITY}")),
+            format!("/{IDENTITY}")
         );
     }
 
@@ -225,8 +226,10 @@ r8su2oorFXPtUXJUxWtqNGVTVYxznN7rCe+SK5gdJKW7aSNjSEFT
         assert!(result.is_err());
     }
 
+    const IDENTITY: &str = "550e8400-e29b-41d4-a716-446655440000";
+
     #[test]
-    fn test_sign_user_directory() {
+    fn test_sign_owner_directory() {
         let signer = CloudFrontSigner::new(
             VALID_TEST_KEY,
             "K1234567890ABC".to_string(),
@@ -234,11 +237,14 @@ r8su2oorFXPtUXJUxWtqNGVTVYxznN7rCe+SK5gdJKW7aSNjSEFT
         )
         .unwrap();
 
-        let result = signer.sign_user_directory("user123");
+        let result = signer.sign_owner_directory(IDENTITY);
         assert!(result.is_ok());
 
         let signed = result.unwrap();
-        assert_eq!(signed.resource_pattern, "https://example.com/user123/*");
+        assert_eq!(
+            signed.resource_pattern,
+            format!("https://example.com/{IDENTITY}/*")
+        );
         assert!(signed.expires_at > 0);
         assert!(!signed.signature.is_empty());
         assert!(!signed.policy.is_empty());
@@ -249,7 +255,7 @@ r8su2oorFXPtUXJUxWtqNGVTVYxznN7rCe+SK5gdJKW7aSNjSEFT
     }
 
     #[test]
-    fn test_sign_user_directory_with_leading_slash() {
+    fn test_sign_owner_directory_with_leading_slash() {
         let signer = CloudFrontSigner::new(
             VALID_TEST_KEY,
             "K1234567890ABC".to_string(),
@@ -257,10 +263,28 @@ r8su2oorFXPtUXJUxWtqNGVTVYxznN7rCe+SK5gdJKW7aSNjSEFT
         )
         .unwrap();
 
-        let result = signer.sign_user_directory("/user123");
+        let result = signer.sign_owner_directory(&format!("/{IDENTITY}"));
         assert!(result.is_ok());
 
         let signed = result.unwrap();
-        assert_eq!(signed.resource_pattern, "https://example.com/user123/*");
+        assert_eq!(
+            signed.resource_pattern,
+            format!("https://example.com/{IDENTITY}/*")
+        );
+    }
+
+    #[test]
+    fn test_sign_owner_directory_ttl_is_one_hour() {
+        let signer = CloudFrontSigner::new(
+            VALID_TEST_KEY,
+            "K1234567890ABC".to_string(),
+            "example.com".to_string(),
+        )
+        .unwrap();
+
+        let signed = signer.sign_owner_directory(IDENTITY).unwrap();
+
+        assert_eq!(signed.expires_at - Utc::now().timestamp(), 3600);
+        assert!(!signed.policy.is_empty());
     }
 }

@@ -54,7 +54,7 @@ cargo fmt --check                    # Format check (CI)
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/storage/health` | Health check (`{ status, uptime, timestamp }`) |
-| `GET` | `/storage/{user_id}/{path}` | File metadata (no trailing slash) or folder listing (trailing slash) |
+| `GET` | `/storage/{owner_id}/{path}` | File metadata (no trailing slash) or folder listing (trailing slash) |
 | `POST` | `/storage/folders` | Create a new folder |
 | `POST` | `/storage/access` | Get signed CloudFront URL for secure file access |
 | `GET` | `/storage/documentation/swagger` | Swagger UI |

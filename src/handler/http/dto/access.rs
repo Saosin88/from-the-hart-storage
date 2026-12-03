@@ -7,7 +7,7 @@ use super::common::DataResponse;
 #[schemars(description = "CloudFront signed access data for secure file downloads")]
 pub struct SignedAccessData {
     #[schemars(
-        description = "Resource pattern that this signature grants access to (e.g., /{user_id}/*)"
+        description = "Resource pattern that this signature grants access to (e.g., /{owner_id}/*)"
     )]
     pub resource_pattern: String,
     #[schemars(

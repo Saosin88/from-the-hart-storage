@@ -94,12 +94,12 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
 
     async fn find_view_links_by_folder(
         &self,
-        user_id: &str,
+        owner_id: &str,
         folder_path: &str,
         limit: i32,
         cursor: Option<String>,
     ) -> Result<(Vec<ViewLink>, Option<String>), StorageError> {
-        let pk = format!("VIEWER#{}#FOLDER#{}", user_id, folder_path);
+        let pk = format!("VIEWER#{}#FOLDER#{}", owner_id, folder_path);
 
         let mut query = self
             .client
@@ -169,8 +169,12 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
         Ok((view_links, next_cursor))
     }
 
-    async fn get_file(&self, user_id: &str, file_path: &str) -> Result<Option<File>, StorageError> {
-        let pk = format!("USER#{}", user_id);
+    async fn get_file(
+        &self,
+        owner_id: &str,
+        file_path: &str,
+    ) -> Result<Option<File>, StorageError> {
+        let pk = format!("USER#{}", owner_id);
         let sk = format!("FILE#{}", file_path);
 
         let output = self
@@ -194,13 +198,13 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
         }
     }
 
-    async fn folder_exists(&self, user_id: &str, folder_path: &str) -> Result<bool, StorageError> {
+    async fn folder_exists(&self, owner_id: &str, folder_path: &str) -> Result<bool, StorageError> {
         use crate::service::file::utils::{get_folder_name, get_parent_folder_path};
 
         let parent_path = get_parent_folder_path(folder_path);
         let folder_name = get_folder_name(folder_path);
 
-        let gsi2_pk = format!("VIEWER#{}#FOLDER#{}", user_id, parent_path);
+        let gsi2_pk = format!("VIEWER#{}#FOLDER#{}", owner_id, parent_path);
         let gsi2_sk_prefix = format!("TYPE#FOLDER#{}#", folder_name);
 
         let output = self
@@ -227,7 +231,7 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
 
     async fn create_folder(
         &self,
-        user_id: &str,
+        owner_id: &str,
         folder_path: &str,
     ) -> Result<ViewLink, StorageError> {
         use crate::service::file::utils::{get_folder_name, get_parent_folder_path};
@@ -237,9 +241,9 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
         let folder_name = get_folder_name(folder_path);
 
         let view_link = ViewLink {
-            viewer_id: user_id.into(),
+            viewer_id: owner_id.into(),
             resource_id: crate::service::models::ResourceId::Folder(folder_path.to_string()),
-            owner_id: user_id.into(),
+            owner_id: owner_id.into(),
             grant_id: "OWNER".into(),
             created_date: now_as_unix_millis(),
             folder_prefix: parent_path,

@@ -35,16 +35,19 @@ pub fn create_api_docs(api: TransformOpenApi) -> TransformOpenApi {
     register_storage_schemas(components);
 
     paths.paths.insert(
-        "/storage/{user_id}/{path}".to_string(),
+        "/storage/{owner_id}/{path}".to_string(),
         ReferenceOr::Item(PathItem {
             get: Some(Operation {
                 summary: Some("Get file metadata or list folder contents".to_string()),
                 description: Some(
                     "Retrieves file metadata or lists folder contents based on path.\n\n\
                     **Path Behavior:**\n\
-                    - Path WITHOUT trailing slash (e.g., `/user123/folder/file.jpg`) → Returns file metadata\n\
-                    - Path WITH trailing slash (e.g., `/user123/folder/`) → Returns folder contents listing\n\
-                    - Empty path (e.g., `/user123` or `/user123/`) → Returns root folder contents\n\n\
+                    - Path WITHOUT trailing slash (e.g., `/{owner_id}/folder/file.jpg`) → Returns file metadata\n\
+                    - Path WITH trailing slash (e.g., `/{owner_id}/folder/`) → Returns folder contents listing\n\
+                    - Empty path (e.g., `/{owner_id}` or `/{owner_id}/`) → Returns root folder contents\n\n\
+                    **Owner scoping:** `owner_id` must be the caller's acting Identity ID and a well-formed UUID.\n\
+                    - Malformed `owner_id` → 400\n\
+                    - `owner_id` not matching the caller's acting Identity → 404\n\n\
                     **Note:** The `path` parameter can be empty or contain multiple segments separated by slashes.\n\n\
                     **Pagination:** Use `limit` and `cursor` query parameters for folder listings.".to_string()
                 ),
@@ -52,14 +55,16 @@ pub fn create_api_docs(api: TransformOpenApi) -> TransformOpenApi {
                 parameters: vec![
                     ReferenceOr::Item(Parameter::Path {
                         parameter_data: ParameterData {
-                            name: "user_id".to_string(),
-                            description: Some("User identifier".to_string()),
+                            name: "owner_id".to_string(),
+                            description: Some(
+                                "Owner Identity ID (UUID) of the storage namespace. Must equal the caller's acting Identity ID.".to_string()
+                            ),
                             required: true,
                             deprecated: None,
                             format: ParameterSchemaOrContent::Schema(SchemaObject {
-                                json_schema: json!({"type": "string"}).try_into().unwrap(),
+                                json_schema: json!({"type": "string", "format": "uuid"}).try_into().unwrap(),
                                 external_docs: None,
-                                example: None,
+                                example: Some(json!("550e8400-e29b-41d4-a716-446655440000")),
                             }),
                             example: None,
                             examples: Default::default(),
@@ -140,7 +145,7 @@ pub fn create_api_docs(api: TransformOpenApi) -> TransformOpenApi {
                         ),
                         (
                             StatusCode::Code(400),
-                            ReferenceOr::Item(error_response("Invalid request parameters")),
+                            ReferenceOr::Item(error_response("Malformed owner_id (not a UUID)")),
                         ),
                         (
                             StatusCode::Code(401),
@@ -148,11 +153,15 @@ pub fn create_api_docs(api: TransformOpenApi) -> TransformOpenApi {
                         ),
                         (
                             StatusCode::Code(403),
-                            ReferenceOr::Item(error_response("Missing required entitlement")),
+                            ReferenceOr::Item(error_response(
+                                "Missing required entitlement, or the caller is not an owner of the acting Identity",
+                            )),
                         ),
                         (
                             StatusCode::Code(404),
-                            ReferenceOr::Item(error_response("File not found")),
+                            ReferenceOr::Item(error_response(
+                                "owner_id does not match the acting Identity, or the resource does not exist",
+                            )),
                         ),
                         (
                             StatusCode::Code(500),
@@ -337,7 +346,7 @@ fn register_storage_schemas(components: &mut aide::openapi::Components) {
                 "description": "Detailed file information",
                 "properties": {
                     "file_url": {"type": "string", "description": "Signed URL to access the file"},
-                    "owner_id": {"type": "string", "description": "Owner user ID"},
+                    "owner_id": {"type": "string", "description": "Owner Identity ID (UUID)"},
                     "file_id": {"type": "string", "description": "Unique file identifier (SHA-256 hash)"},
                     "file_name": {"type": "string", "description": "Original file name"},
                     "file_path": {"type": "string", "description": "Full path of the file in storage"},

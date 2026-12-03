@@ -185,10 +185,51 @@ When multiple owners share folders with the same name, browsing the folder via G
 
 **No schema migrations needed.** The Phase 1 schema supports Phase 2 natively. `grant_id` already exists on ViewLinks. `owner_id` is already distinct from `viewer_id`. GSI2 already works for non-owner viewers.
 
+## Identity-keyed migration (2026-12-03)
+
+> Locked decisions recorded by `specs/identity-keyed-storage/`. Phase 2 must build on these;
+> they are not open for re-litigation when the Phase 2 spec is written.
+
+Phase 1 was implemented keyed on the JWT `user_id` (the Firebase **Principal** UID). This
+migration moves every Storage resource to key on the **Identity** ID instead and shrinks the
+authorization surface to exactly two branches.
+
+### Locked decisions
+
+| Decision | Record |
+|----------|--------|
+| **identity-scoped sharing** | Sharing grants are keyed on Identity IDs, never Principal UIDs. `recipient_id` and `viewer_id` are **Identity IDs**. |
+| **owner-scoped URL** | The URL form is `/storage/{owner_id}/{path}` where `owner_id` is an Identity ID (UUID). There is no Principal in any URL. |
+| **two-branch authorization** | Access is granted when `acting_identity == owner_id` (owner, full access) **OR** a matching `SHARE_GRANT` exists (scoped access). Nothing else grants access. |
+| **permissions** | Only `READ/READ_WRITE` are modeled. No separate permission levels beyond these two. |
+| **viewer role deferred** | The `viewer` Identity role is **deferred**: Storage does not require or interpret it. Storage reads exactly one role string, `"owner"`. |
+| **roles Storage never interprets** | Storage never interprets `admin` or `viewer` roles. An admin acting as a non-owned Identity is denied (403), exactly like any other non-owner. |
+| **deferred access kinds** | `owner-transfer`, `editor`, and `commenter` grants are deferred out of Phase 2 scope. |
+
+### Open Phase 2 question — signed-cookie cross-owner access (NOT solved)
+
+CloudFront signed cookies are scoped to a single directory (`/{owner_id}/*`). That makes
+cross-owner access through the grant branch impossible with today's cookie model: a recipient's
+cookies cannot read the owner's directory. Phase 2 must choose one of:
+
+1. **Per-owner cookies** — mint one cookie set per owner whose grants the recipient holds.
+2. **Per-file signed URLs** — sign each shared file URL individually instead of a directory scope.
+
+This is recorded as an **open Phase 2 question**, deliberately unsolved here. See also
+`TODO.md` item 17.
+
+### What this means for the Phase 2 plan above
+
+- `SHARE_GRANT.PK` is `USER#{owner_id}` with owner and recipient both **Identity** IDs.
+- GSI1 (`ACCESS#{recipient_id}`) is queried with an **Identity** ID.
+- Grant endpoints take an owner Identity ID and are authorized by the same `owner | grant`
+  two-branch rule as the file routes.
+- The `grant_id` on recipient ViewLinks still identifies the authorizing `SHARE_GRANT`.
+
 ## Open Decisions (to resolve in Phase 2 spec)
 
 1. **Grant expiration:** Should grants have an optional expiry time?
-2. **READ vs READ/WRITE permissions:** Implement both or READ-only for MVP?
+2. ~~**READ vs READ/WRITE permissions:** Implement both or READ-only for MVP?~~ **Resolved:** `READ/READ_WRITE` only (see *Identity-keyed migration*).
 3. **Async vs sync grant revocation:** Build sync first, async later?
 4. **Grant email notifications:** Should the system notify recipients when they receive a share?
 5. **Recipient upload to shared folder:** How does READ/WRITE work with S3 key = `{owner_id}/{file_path}`?

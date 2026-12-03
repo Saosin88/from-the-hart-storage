@@ -28,7 +28,7 @@ pub async fn entitlement_gate(mut request: Request, next: Next) -> Result<Respon
 
     if !claims.has_storage_entitlement() {
         tracing::warn!(
-            user_id = %claims.user_id,
+            acting_identity = %claims.acting_identity(),
             path = %request.uri().path(),
             "Denied: 'storage' entitlement missing"
         );
@@ -40,7 +40,7 @@ pub async fn entitlement_gate(mut request: Request, next: Next) -> Result<Respon
     Ok(next.run(request).await)
 }
 
-/// The authenticated Principal's `user_id`, produced after the gate has passed.
+/// The acting Identity ID, produced after the gate and the owner-role check have passed.
 #[derive(Debug, Clone)]
 pub struct StorageUser(pub String);
 
@@ -53,7 +53,17 @@ impl<S: Send + Sync> FromRequestParts<S> for StorageUser {
             HttpError::unauthorized()
         })?;
 
-        Ok(Self(claims.user_id.clone()))
+        // Fail closed: a Principal acting as an Identity it does not own is denied.
+        if !claims.is_owner_of(claims.acting_identity()) {
+            tracing::warn!(
+                acting_identity = %claims.acting_identity(),
+                path = %parts.uri.path(),
+                "Denied: Principal is not an owner of the acting Identity"
+            );
+            return Err(HttpError::forbidden());
+        }
+
+        Ok(Self(claims.acting_identity.clone()))
     }
 }
 
@@ -78,9 +88,20 @@ mod tests {
         request.into_parts().0
     }
 
-    fn claims(user_id: &str) -> Claims {
+    const IDENTITY_A: &str = "550e8400-e29b-41d4-a716-446655440000";
+    const IDENTITY_B: &str = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
+
+    fn claims(acting_identity: &str, roles: &[&str]) -> Claims {
         Claims {
-            user_id: user_id.to_string(),
+            acting_identity: acting_identity.to_string(),
+            identities: if roles.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                std::collections::HashMap::from([(
+                    acting_identity.to_string(),
+                    roles.iter().map(ToString::to_string).collect(),
+                )])
+            },
             exp: None,
             iat: None,
             entitlements: Some(vec!["storage".to_string()]),
@@ -88,14 +109,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_storage_user_reads_claims_from_extensions() {
-        let mut parts = parts_with(Some(claims("user-1")));
+    async fn test_storage_user_yields_acting_identity_for_owner() {
+        let mut parts = parts_with(Some(claims(IDENTITY_A, &["owner"])));
 
         let user = StorageUser::from_request_parts(&mut parts, &())
             .await
             .unwrap();
 
-        assert_eq!(user.0, "user-1");
+        assert_eq!(user.0, IDENTITY_A);
+    }
+
+    #[tokio::test]
+    async fn test_storage_user_non_owner_is_forbidden() {
+        // acting identity not a key in `identities` at all
+        let mut parts = parts_with(Some(Claims {
+            acting_identity: IDENTITY_A.to_string(),
+            identities: std::collections::HashMap::from([(
+                IDENTITY_B.to_string(),
+                vec!["owner".to_string()],
+            )]),
+            exp: None,
+            iat: None,
+            entitlements: Some(vec!["storage".to_string()]),
+        }));
+
+        let error = StorageUser::from_request_parts(&mut parts, &())
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+        assert_eq!(error.response.error.code, "FORBIDDEN");
+    }
+
+    #[tokio::test]
+    async fn test_storage_user_without_owner_role_is_forbidden() {
+        for roles in [&["viewer"][..], &["admin"][..], &[][..]] {
+            let mut parts = parts_with(Some(claims(IDENTITY_A, roles)));
+
+            let error = StorageUser::from_request_parts(&mut parts, &())
+                .await
+                .unwrap_err();
+
+            assert_eq!(
+                error.status,
+                StatusCode::FORBIDDEN,
+                "expected 403 for roles {roles:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_storage_user_near_miss_owner_role_is_forbidden() {
+        for role in ["Owner", "OWNER", "owner "] {
+            let mut parts = parts_with(Some(claims(IDENTITY_A, &[role])));
+
+            let error = StorageUser::from_request_parts(&mut parts, &())
+                .await
+                .unwrap_err();
+
+            assert_eq!(
+                error.status,
+                StatusCode::FORBIDDEN,
+                "expected 403 for role {role:?}"
+            );
+        }
     }
 
     #[tokio::test]

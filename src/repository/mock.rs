@@ -146,7 +146,9 @@ pub struct MockDynamoDbRepository {
     pub strict: Arc<AtomicBool>,
     pub put_file_calls: Arc<Mutex<Vec<PutFileCall>>>,
     pub put_file_responses: PutFileResponses,
+    pub find_view_links_calls: Arc<Mutex<Vec<(String, String)>>>,
     pub find_view_links_responses: FindViewLinksResponses,
+    pub get_file_calls: Arc<Mutex<Vec<(String, String)>>>,
     pub get_file_responses: GetFileResponses,
     pub folder_exists_calls: Arc<Mutex<Vec<FolderExistsCall>>>,
     pub folder_exists_responses: FolderExistsResponses,
@@ -277,6 +279,16 @@ impl MockDynamoDbRepository {
     }
 
     #[must_use]
+    pub fn get_file_calls(&self) -> Vec<(String, String)> {
+        self.get_file_calls.lock().unwrap().clone()
+    }
+
+    #[must_use]
+    pub fn find_view_links_calls(&self) -> Vec<(String, String)> {
+        self.find_view_links_calls.lock().unwrap().clone()
+    }
+
+    #[must_use]
     pub fn folder_exists_calls(&self) -> Vec<FolderExistsCall> {
         self.folder_exists_calls.lock().unwrap().clone()
     }
@@ -316,11 +328,16 @@ impl DynamoDbRepositoryTrait for MockDynamoDbRepository {
 
     async fn find_view_links_by_folder(
         &self,
-        _user_id: &str,
-        _folder_path: &str,
+        owner_id: &str,
+        folder_path: &str,
         _limit: i32,
         _cursor: Option<String>,
     ) -> Result<(Vec<ViewLink>, Option<String>), StorageError> {
+        self.find_view_links_calls
+            .lock()
+            .unwrap()
+            .push((owner_id.to_string(), folder_path.to_string()));
+
         let mut lock = self.find_view_links_responses.lock().unwrap();
         if let Some(response) = lock.pop_front() {
             return response;
@@ -338,9 +355,14 @@ impl DynamoDbRepositoryTrait for MockDynamoDbRepository {
 
     async fn get_file(
         &self,
-        _user_id: &str,
-        _file_path: &str,
+        owner_id: &str,
+        file_path: &str,
     ) -> Result<Option<File>, StorageError> {
+        self.get_file_calls
+            .lock()
+            .unwrap()
+            .push((owner_id.to_string(), file_path.to_string()));
+
         let mut lock = self.get_file_responses.lock().unwrap();
         if let Some(response) = lock.pop_front() {
             return response;
@@ -352,11 +374,11 @@ impl DynamoDbRepositoryTrait for MockDynamoDbRepository {
         Ok(None)
     }
 
-    async fn folder_exists(&self, user_id: &str, folder_path: &str) -> Result<bool, StorageError> {
+    async fn folder_exists(&self, owner_id: &str, folder_path: &str) -> Result<bool, StorageError> {
         self.folder_exists_calls
             .lock()
             .unwrap()
-            .push((user_id.to_string(), folder_path.to_string()));
+            .push((owner_id.to_string(), folder_path.to_string()));
 
         let mut lock = self.folder_exists_responses.lock().unwrap();
         if let Some(response) = lock.pop_front() {
@@ -371,13 +393,13 @@ impl DynamoDbRepositoryTrait for MockDynamoDbRepository {
 
     async fn create_folder(
         &self,
-        user_id: &str,
+        owner_id: &str,
         folder_path: &str,
     ) -> Result<ViewLink, StorageError> {
         self.create_folder_calls
             .lock()
             .unwrap()
-            .push((user_id.to_string(), folder_path.to_string()));
+            .push((owner_id.to_string(), folder_path.to_string()));
 
         let mut lock = self.create_folder_responses.lock().unwrap();
         if let Some(response) = lock.pop_front() {

@@ -1,11 +1,11 @@
 use crate::{error::StorageError, repository::DynamoDbRepositoryTrait, service::models::File};
 
 pub async fn get_file(
-    user_id: &str,
+    owner_id: &str,
     path: &str,
     dynamo_db_repository: &(impl DynamoDbRepositoryTrait + ?Sized),
 ) -> Result<Option<File>, StorageError> {
-    dynamo_db_repository.get_file(user_id, path).await
+    dynamo_db_repository.get_file(owner_id, path).await
 }
 
 #[cfg(test)]

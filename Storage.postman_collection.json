@@ -2,7 +2,7 @@
 	"info": {
 		"_postman_id": "a1b2c3d4-e5f6-4a5b-8c9d-0e1f2a3b4c5d",
 		"name": "From The Hart - Storage API",
-		"description": "Secure cloud storage API for From The Hart platform.\n\n## Features\n- Health monitoring and status checks\n- CloudFront signed access for secure file access\n- File and folder listing with metadata\n- Folder creation\n- RESTful API design\n- Comprehensive error handling\n\n## Authentication\nEvery request goes through the API Gateway. Send the ID token in the standard\n`Authorization: Bearer <jwt>` header. The token MUST belong to a Principal whose\ncustom claims include `entitlements: [\"storage\"]` — otherwise protected endpoints\nreturn 403 FORBIDDEN. The gateway internally renames this to\n`X-From-The-Hart-Authorization` before forwarding to the Storage Lambda; clients\nnever set that header themselves.\n\n## Variables (set these in a Postman environment or global scope)\n- `base_url`: API Gateway base URL (prod: https://api.fromthehart.tech; for local\n  dev use your `wrangler dev` URL, e.g. http://localhost:8787)\n- `jwt_token`: a valid ID token from a Principal holding the `storage` entitlement\n  (obtain via POST /auth/login after the Principal has been granted `storage`)\n- `user_id`: the Firebase UID (Principal ID) you are testing as",
+		"description": "Secure cloud storage API for From The Hart platform.\n\n## Features\n- Health monitoring and status checks\n- CloudFront signed access for secure file access\n- File and folder listing with metadata\n- Folder creation\n- RESTful API design\n- Comprehensive error handling\n\n## Authentication\nEvery request goes through the API Gateway. Send the ID token in the standard\n`Authorization: Bearer <jwt>` header. The token MUST belong to a Principal whose\ncustom claims include `entitlements: [\"storage\"]` — otherwise protected endpoints\nreturn 403 FORBIDDEN. The gateway internally renames this to\n`X-From-The-Hart-Authorization` before forwarding to the Storage Lambda; clients\nnever set that header themselves.\n\n## Variables (set these in a Postman environment or global scope)\n- `base_url`: API Gateway base URL (prod: https://api.fromthehart.tech; for local\n  dev use your `wrangler dev` URL, e.g. http://localhost:8787)\n- `jwt_token`: a valid ID token from a Principal holding the `storage` entitlement\n  (obtain via POST /auth/login after the Principal has been granted `storage`)\n- `owner_id`: the Identity ID (UUID) of the **acting Identity** on the token. Must equal the `acting_identity` claim — a mismatch returns 404, a non-UUID returns 400",
 		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
 	},
 	"item": [
@@ -177,7 +177,7 @@
 								"access"
 							]
 						},
-						"description": "Generate CloudFront signed access for user files.\n\nThis endpoint generates CloudFront signed URLs and sets signed cookies that grant access to all files in the authenticated user's directory. The signature is valid for 1 hour.\n\n**Authentication:** Requires a valid JWT token in the Authorization header (Bearer token).\n\n**Usage:**\n1. Call this endpoint to get signed access credentials\n2. Use the returned `query_params` to append to any file URL for signed access\n3. Alternatively, the browser will automatically send the signed cookies with subsequent requests\n\n**Response includes:**\n- Query parameters for signed URLs\n- Three Set-Cookie headers (CloudFront-Policy, CloudFront-Signature, CloudFront-Key-Pair-Id)\n\n**Security:**\n- Cookies are set with Secure, HttpOnly, and SameSite=None attributes\n- Access is limited to the authenticated user's directory pattern: `/{user_id}/*`\n- Signatures expire after 1 hour"
+						"description": "Generate CloudFront signed access for the acting Identity's files.\n\nThis endpoint generates CloudFront signed URLs and sets signed cookies that grant access to all files in the acting Identity's directory. The signature is valid for 1 hour.\n\n**Authentication:** Requires a valid JWT token in the Authorization header (Bearer token).\n\n**Usage:**\n1. Call this endpoint to get signed access credentials\n2. Use the returned `query_params` to append to any file URL for signed access\n3. Alternatively, the browser will automatically send the signed cookies with subsequent requests\n\n**Response includes:**\n- Query parameters for signed URLs\n- Three Set-Cookie headers (CloudFront-Policy, CloudFront-Signature, CloudFront-Key-Pair-Id)\n\n**Security:**\n- Cookies are set with Secure, HttpOnly, and SameSite=None attributes\n- Access is limited to the acting Identity's directory pattern: `/{owner_id}/*`\n- Signatures expire after 1 hour"
 					},
 					"response": [
 						{
@@ -641,13 +641,13 @@
 							}
 						],
 						"url": {
-							"raw": "{{base_url}}/storage/{{user_id}}",
+							"raw": "{{base_url}}/storage/{{owner_id}}",
 							"host": [
 								"{{base_url}}"
 							],
 							"path": [
 								"storage",
-								"{{user_id}}"
+								"{{owner_id}}"
 							]
 						},
 						"description": "List all files and folders in the user's root directory.\n\nReturns:\n- `items`: Array of files and folders with metadata\n- `next_cursor`: Pagination cursor (if more items available)\n\nEach item includes:\n- File/folder name, size, media type\n- Creation date\n- Resource, owner, and viewer IDs\n- Folder prefix and path information"
@@ -716,13 +716,13 @@
 							}
 						],
 						"url": {
-							"raw": "{{base_url}}/storage/{{user_id}}/documents/",
+							"raw": "{{base_url}}/storage/{{owner_id}}/documents/",
 							"host": [
 								"{{base_url}}"
 							],
 							"path": [
 								"storage",
-								"{{user_id}}",
+								"{{owner_id}}",
 								"documents",
 								""
 							]
@@ -765,13 +765,13 @@
 							}
 						],
 						"url": {
-							"raw": "{{base_url}}/storage/{{user_id}}/vacation-photo.jpg",
+							"raw": "{{base_url}}/storage/{{owner_id}}/vacation-photo.jpg",
 							"host": [
 								"{{base_url}}"
 							],
 							"path": [
 								"storage",
-								"{{user_id}}",
+								"{{owner_id}}",
 								"vacation-photo.jpg"
 							]
 						},
@@ -851,13 +851,13 @@
 							}
 						],
 						"url": {
-							"raw": "{{base_url}}/storage/{{user_id}}/documents/report.pdf",
+							"raw": "{{base_url}}/storage/{{owner_id}}/documents/report.pdf",
 							"host": [
 								"{{base_url}}"
 							],
 							"path": [
 								"storage",
-								"{{user_id}}",
+								"{{owner_id}}",
 								"documents",
 								"report.pdf"
 							]
@@ -892,7 +892,7 @@
 	],
 	"variable": [
 		{
-			"key": "user_id",
+			"key": "owner_id",
 			"value": "test-user-123",
 			"type": "string"
 		}

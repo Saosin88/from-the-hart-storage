@@ -1,5 +1,16 @@
 # Phase 1 — Single-User File Storage: Requirements
 
+## Post-identity-migration note
+
+> **Superseded terminology (2026-12-03).** Every `owner_id`, `viewer_id`, and `user_id`
+> reference in this Phase 1 spec now means an **Identity** ID, not a Firebase **Principal** UID.
+> The `/storage/{user_id}/…` URL form in this spec is `/storage/{owner_id}/…` in the current
+> code: the path segment is validated as a UUID and must equal the caller's `acting_identity`,
+> otherwise the request is rejected before any query (400 malformed, 404 mismatch, 403 non-owner).
+>
+> **Prerequisite:** `specs/identity-keyed-storage/` (implemented) performed the migration. Where
+> this Phase 1 document and that spec disagree, the migration spec wins.
+
 ## 1. Summary
 
 A single-user file storage service that lets one person upload, browse, retrieve, and delete their own files and folders. Files are stored in S3 and accessed through CloudFront using signed cookies. Metadata lives in DynamoDB via a single-table design. Folder browsing uses GSI2 (ViewLinkIndex) with folders sorted before files, then by creation date. Sharing is explicitly excluded — every ViewLink carries `grant_id: "OWNER"`, meaning only the resource owner can see their own files.

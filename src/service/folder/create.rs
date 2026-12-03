@@ -47,18 +47,18 @@ fn validate_folder_path(folder_path: &str) -> Result<(), StorageError> {
 
 pub async fn create_folder(
     repo: &dyn DynamoDbRepositoryTrait,
-    user_id: &str,
+    owner_id: &str,
     folder_path: &str,
 ) -> Result<ViewLink, StorageError> {
     validate_folder_path(folder_path)?;
 
-    if repo.folder_exists(user_id, folder_path).await? {
-        return repo.create_folder(user_id, folder_path).await;
+    if repo.folder_exists(owner_id, folder_path).await? {
+        return repo.create_folder(owner_id, folder_path).await;
     }
 
     let parent_path = get_parent_folder_path(folder_path);
     if !parent_path.is_empty() {
-        let parent_exists = repo.folder_exists(user_id, &parent_path).await?;
+        let parent_exists = repo.folder_exists(owner_id, &parent_path).await?;
         if !parent_exists {
             return Err(StorageError::NotFound {
                 context: format!("Parent folder '{}' does not exist", parent_path),
@@ -66,7 +66,7 @@ pub async fn create_folder(
         }
     }
 
-    repo.create_folder(user_id, folder_path).await
+    repo.create_folder(owner_id, folder_path).await
 }
 
 #[cfg(test)]
@@ -76,12 +76,12 @@ mod tests {
     use crate::service::file::utils::get_folder_name;
     use crate::utils::time;
 
-    fn mock_view_link(user_id: &str, folder_path: &str) -> ViewLink {
+    fn mock_view_link(owner_id: &str, folder_path: &str) -> ViewLink {
         use crate::service::models::ResourceId;
         ViewLink {
-            viewer_id: user_id.into(),
+            viewer_id: owner_id.into(),
             resource_id: ResourceId::Folder(folder_path.into()),
-            owner_id: user_id.into(),
+            owner_id: owner_id.into(),
             grant_id: "OWNER".into(),
             created_date: time::now_as_unix_millis(),
             folder_prefix: get_parent_folder_path(folder_path),

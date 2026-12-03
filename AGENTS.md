@@ -58,7 +58,7 @@ Gated by the `sqs` feature flag. Runs after S3 object creation; writes the enric
 - **Handler flattening** — handlers live directly under `handler/http/`, not nested under `handler/http/storage/`.
 - **Protected routes go behind the gate** — in `handler/http/routes.rs`, every route that is not `health` or `documentation*` belongs in the `protected_router` (which carries `route_layer(from_fn(entitlement_gate))`), and its handler takes `StorageUser` as an extractor. Handlers MUST NOT read or decode `X-From-The-Hart-Authorization` themselves — the gate decodes it exactly once and injects `Claims` into request extensions. A new extractor used with `api_route` also needs `impl aide::OperationInput` (see `StorageUser`).
 - **ViewLink** — central domain type; see CONTEXT.md for definition. `for_owner()` and `for_owner_folder()` are the canonical constructors.
-- **Trailing-Slash Routing:** The wildcard `GET /storage/{user_id}/{*path}` uses path-based routing to distinguish folder listing from file retrieval:
+- **Trailing-Slash Routing:** The wildcard `GET /storage/{owner_id}/{*path}` uses path-based routing to distinguish folder listing from file retrieval:
   - Path **ends with `/`** or is **empty** → Folder Listing
   - Path **does NOT end with `/`** → File Retrieval
   - Hitting a folder path without a trailing slash → 404
@@ -71,6 +71,14 @@ Gated by the `sqs` feature flag. Runs after S3 object creation; writes the enric
 - **No `Arc<str>`** in models — use `String`. Simpler, and the sharing isn't worth it at this scale.
 - **Terraform** — use block `key_schema { ... }` syntax for DynamoDB GSIs, not inline `hash_key`/`range_key` shorthand.
 - Lint rules, edition, formatting, and `#[must_use]` are enforced by `Cargo.toml` and `rust-toolchain.toml` — see those files for the authoritative config.
+
+### Identity-keyed storage
+
+- **`owner_id`/`viewer_id` hold Identity IDs** — UUIDs from the Identity service, never Firebase Principal UIDs. Field names, DynamoDB attributes, and S3 key layout are unchanged; only the values are Identity IDs.
+- **`acting_identity` is the seam** — `Claims.acting_identity` is the single source of the caller's Identity. Handlers take `StorageUser(acting_identity)`; nothing else reads the Principal UID (Storage no longer reads it at all).
+- **Handlers MUST enforce `owner_id == acting_identity` + `"owner"` role** — the `StorageUser` extractor enforces the exact `"owner"` role (403 fail closed); the wildcard handler then validates `owner_id` is a UUID (400) and equals `acting_identity` (404, no existence leak) before any repository call. Storage reads exactly two authorization values: the `"storage"` entitlement and the `"owner"` role.
+- **SQS trusts the S3 prefix (no JWT)** — there is no token in the SQS path, so the first S3 key segment is treated as the owner Identity ID. `parse_and_init_file` rejects a non-UUID prefix with `InvalidFormat` → batch-item failure → existing DLQ.
+
 
 ## Boundaries
 
