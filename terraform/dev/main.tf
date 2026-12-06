@@ -67,11 +67,13 @@ module "sqs_worker" {
     APP_THUMBNAIL_QUEUE_URL = module.thumbnail_queue.queue_url
   }
 
+  event_source_enabled         = true
   event_source_arn             = module.from_the_hart_storage_notifications.queue_arn
   event_source_batch_size      = 10
   event_source_batching_window = 30
   event_source_max_concurrency = 2
 
+  secondary_event_source_enabled         = true
   secondary_event_source_arn             = module.thumbnail_queue.queue_arn
   secondary_event_source_batch_size      = 5
   secondary_event_source_batching_window = 5

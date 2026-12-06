@@ -73,10 +73,22 @@ variable "event_source_max_concurrency" {
   default     = 2
 }
 
+variable "event_source_enabled" {
+  description = "Whether to create the primary event source mapping. `count` needs a plan-time-known value, and an ARN from a resource created in the same apply is unknown, so this cannot be inferred from event_source_arn."
+  type        = bool
+  default     = false
+}
+
 variable "secondary_event_source_arn" {
   description = "ARN of a second event source (e.g., a thumbnail SQS queue) for an additional event source mapping"
   type        = string
   default     = null
+}
+
+variable "secondary_event_source_enabled" {
+  description = "Whether to create the secondary event source mapping. `count` needs a plan-time-known value, and an ARN from a resource created in the same apply is unknown, so this cannot be inferred from secondary_event_source_arn."
+  type        = bool
+  default     = false
 }
 
 variable "secondary_event_source_batch_size" {
