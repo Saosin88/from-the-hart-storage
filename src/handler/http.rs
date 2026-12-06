@@ -1,9 +1,15 @@
-pub mod access;
+pub mod bulk;
 pub mod dto;
 pub mod entitlement;
 pub mod error;
 pub mod folder;
 pub mod health;
+pub mod item;
 pub mod list;
+pub mod media;
 pub mod openapi;
 pub mod routes;
+pub mod signed_urls;
+pub mod support;
+pub mod trash;
+pub mod upload;

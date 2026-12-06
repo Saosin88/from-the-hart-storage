@@ -17,3 +17,13 @@ variable "tags" {
   description = "Tags to apply to all resources"
   type        = map(string)
 }
+variable "cors_allowed_origins" {
+  description = "Origins allowed to PUT/GET directly against the bucket via presigned URLs (the SPA)"
+  type        = list(string)
+  default = [
+    "https://fromthehart.tech",
+    "https://www.fromthehart.tech",
+    "https://dev.fromthehart.tech",
+    "http://localhost:3000",
+  ]
+}

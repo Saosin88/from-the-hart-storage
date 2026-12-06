@@ -72,3 +72,27 @@ variable "event_source_max_concurrency" {
   type        = number
   default     = 2
 }
+
+variable "secondary_event_source_arn" {
+  description = "ARN of a second event source (e.g., a thumbnail SQS queue) for an additional event source mapping"
+  type        = string
+  default     = null
+}
+
+variable "secondary_event_source_batch_size" {
+  description = "Batch size for the secondary event source mapping"
+  type        = number
+  default     = 10
+}
+
+variable "secondary_event_source_batching_window" {
+  description = "Maximum batching window in seconds for the secondary event source mapping"
+  type        = number
+  default     = 30
+}
+
+variable "secondary_event_source_max_concurrency" {
+  description = "Maximum concurrency for the secondary event source mapping"
+  type        = number
+  default     = 2
+}

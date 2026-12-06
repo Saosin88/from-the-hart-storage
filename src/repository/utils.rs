@@ -1,258 +1,299 @@
 use aws_sdk_dynamodb::types::AttributeValue;
 use std::collections::HashMap;
 
-use crate::service::models::{File, ViewLink};
+use crate::error::StorageError;
+use crate::service::models::{Grant, Intent, Item, ItemKind, MediaType, Permission, ScopeType};
+
+/// Largest 13-digit millisecond value — the anchor for inverted date sort keys.
+const MAX_SORT_MS: i64 = 9_999_999_999_999;
 
 #[must_use]
-pub fn view_link_to_dynamo_item(view_link: &ViewLink) -> HashMap<String, AttributeValue> {
-    let mut item = HashMap::new();
-
-    item.insert(
-        "PK".to_string(),
-        AttributeValue::S(format!("USER#{}", view_link.viewer_id)),
-    );
-
-    let (sk, item_type, resource_id_str) = match &view_link.resource_id {
-        crate::service::models::ResourceId::Folder(folder_path) => {
-            let sk = format!("VIEWLINK#{}#FOLDER#{}", view_link.owner_id, folder_path);
-            (sk, "FOLDER_VIEW_LINK", format!("FOLDER#{}", folder_path))
-        }
-        crate::service::models::ResourceId::File(file_id) => {
-            let sk = format!("VIEWLINK#{}#FILE#{}", view_link.owner_id, file_id);
-            (sk, "FILE_VIEW_LINK", file_id.clone())
-        }
-    };
-
-    item.insert("SK".to_string(), AttributeValue::S(sk));
-
-    item.insert(
-        "item_type".to_string(),
-        AttributeValue::S(item_type.to_string()),
-    );
-    item.insert(
-        "resource_id".to_string(),
-        AttributeValue::S(resource_id_str),
-    );
-    item.insert(
-        "owner_id".to_string(),
-        AttributeValue::S(view_link.owner_id.to_string()),
-    );
-    item.insert(
-        "grant_id".to_string(),
-        AttributeValue::S(view_link.grant_id.to_string()),
-    );
-    item.insert(
-        "created_date".to_string(),
-        AttributeValue::N(view_link.created_date.to_string()),
-    );
-    item.insert(
-        "folder_prefix".to_string(),
-        AttributeValue::S(view_link.folder_prefix.to_string()),
-    );
-    item.insert(
-        "name".to_string(),
-        AttributeValue::S(view_link.name.to_string()),
-    );
-    item.insert(
-        "media_type".to_string(),
-        AttributeValue::S(view_link.media_type.to_string()),
-    );
-    item.insert(
-        "size_bytes".to_string(),
-        AttributeValue::N(view_link.size_bytes.to_string()),
-    );
-
-    item.insert(
-        "GSI2PK".to_string(),
-        AttributeValue::S(format!(
-            "VIEWER#{}#FOLDER#{}",
-            view_link.viewer_id, view_link.folder_prefix
-        )),
-    );
-
-    let gsi2_sk = match &view_link.resource_id {
-        crate::service::models::ResourceId::Folder(_) => {
-            format!("TYPE#FOLDER#{}#{}", view_link.name, view_link.owner_id)
-        }
-        crate::service::models::ResourceId::File(file_id) => {
-            format!(
-                "TYPE#FILE#{}#{}#{}",
-                view_link.created_date, view_link.media_type, file_id
-            )
-        }
-    };
-
-    item.insert("GSI2SK".to_string(), AttributeValue::S(gsi2_sk));
-
-    item
+pub fn item_pk(item_id: &str) -> String {
+    format!("ITEM#{item_id}")
 }
 
 #[must_use]
-pub fn file_to_dynamo_item(file: &File) -> HashMap<String, AttributeValue> {
-    let mut item = HashMap::new();
+pub fn intent_pk(item_id: &str) -> String {
+    format!("INTENT#{item_id}")
+}
 
-    item.insert(
-        "PK".to_string(),
-        AttributeValue::S(format!("USER#{}", file.owner_id)),
-    );
-    item.insert(
-        "SK".to_string(),
-        AttributeValue::S(format!("FILE#{}", file.file_path)),
-    );
-    item.insert(
-        "item_type".to_string(),
-        AttributeValue::S("FILE".to_string()),
-    );
-    item.insert(
-        "owner_id".to_string(),
-        AttributeValue::S(file.owner_id.to_string()),
-    );
-    item.insert(
-        "resource_id".to_string(),
-        AttributeValue::S(file.file_id.to_string()),
-    );
-    item.insert(
-        "file_name".to_string(),
-        AttributeValue::S(file.file_name.to_string()),
-    );
-    item.insert(
-        "file_path".to_string(),
-        AttributeValue::S(file.file_path.to_string()),
-    );
-    item.insert(
-        "folder_prefix".to_string(),
-        AttributeValue::S(file.folder_prefix.to_string()),
-    );
-    item.insert(
+#[must_use]
+pub fn owner_pk(owner_id: &str) -> String {
+    format!("OWNER#{owner_id}")
+}
+
+#[must_use]
+pub fn children_gsi_pk(parent_id: &str) -> String {
+    format!("PARENT#{parent_id}")
+}
+
+#[must_use]
+pub fn media_gsi_pk(owner_id: &str) -> String {
+    format!("OWNER#{owner_id}#MEDIA")
+}
+
+#[must_use]
+pub fn trash_gsi_pk(owner_id: &str) -> String {
+    format!("TRASH#{owner_id}")
+}
+
+#[must_use]
+pub fn shared_with_me_gsi_pk(recipient_id: &str) -> String {
+    format!("RECIPIENT#{recipient_id}")
+}
+
+/// `{type_rank}#{sort}#{item_id}` — folders first (rank 0, A–Z) then files
+/// (rank 1, newest-first via an inverted timestamp).
+#[must_use]
+pub fn children_gsi_sk(item: &Item) -> String {
+    let sort = match item.kind {
+        ItemKind::Folder => item.name.clone(),
+        ItemKind::File => format!("{:013}", MAX_SORT_MS - item.created_date),
+    };
+    format!("{}#{}#{}", item.kind.type_rank(), sort, item.item_id)
+}
+
+#[must_use]
+pub fn media_gsi_sk(item: &Item) -> String {
+    format!("{:013}#{}", item.sort_date, item.item_id)
+}
+
+#[must_use]
+pub fn trash_gsi_sk(item: &Item) -> String {
+    format!(
+        "{:013}#{}",
+        item.trashed_date.unwrap_or(item.created_date),
+        item.item_id
+    )
+}
+
+#[must_use]
+pub fn grant_gsi_sk(grant: &Grant) -> String {
+    format!(
+        "GRANT#{:013}#{}#{}",
+        grant.created_date, grant.owner_id, grant.grant_id
+    )
+}
+
+#[must_use]
+pub fn item_to_dynamo_item(item: &Item) -> HashMap<String, AttributeValue> {
+    let mut attrs = HashMap::new();
+
+    attrs.insert("PK".to_string(), s(item_pk(&item.item_id)));
+    attrs.insert("SK".to_string(), s("META".to_string()));
+    attrs.insert("item_type".to_string(), s("ITEM".to_string()));
+    attrs.insert("item_id".to_string(), s(item.item_id.clone()));
+    attrs.insert("kind".to_string(), s(item.kind.as_str().to_string()));
+    attrs.insert("parent_id".to_string(), s(item.parent_id.clone()));
+    attrs.insert("name".to_string(), s(item.name.clone()));
+    attrs.insert("owner_id".to_string(), s(item.owner_id.clone()));
+    attrs.insert("size_bytes".to_string(), n(item.size_bytes));
+    attrs.insert(
         "media_type".to_string(),
-        AttributeValue::S(file.media_type.to_string()),
+        s(item.media_type.as_str().to_string()),
     );
-    item.insert(
-        "content_type".to_string(),
-        AttributeValue::S(file.content_type.to_string()),
+    attrs.insert("content_type".to_string(), s(item.content_type.clone()));
+    attrs.insert("created_date".to_string(), n(item.created_date));
+    attrs.insert("sort_date".to_string(), n(item.sort_date));
+    attrs.insert(
+        "thumbnail_ready".to_string(),
+        AttributeValue::Bool(item.thumbnail_ready),
     );
-    item.insert(
-        "size_bytes".to_string(),
-        AttributeValue::N(file.size_bytes.to_string()),
-    );
-    item.insert(
-        "created_date".to_string(),
-        AttributeValue::N(file.created_date.to_string()),
-    );
-    item.insert(
-        "bucket_key".to_string(),
-        AttributeValue::S(file.bucket_key.to_string()),
-    );
-    item.insert(
-        "bucket".to_string(),
-        AttributeValue::S(file.bucket.to_string()),
-    );
+    attrs.insert("trash".to_string(), AttributeValue::Bool(item.trash));
 
-    if let Some(metadata) = &file.media_metadata
-        && let Ok(meta_json) = serde_json::to_string(metadata)
-    {
-        item.insert("MediaMetadata".to_string(), AttributeValue::S(meta_json));
+    if let Some(metadata) = &item.media_metadata {
+        match serde_json::to_string(metadata) {
+            Ok(json) => {
+                attrs.insert("media_metadata".to_string(), s(json));
+            }
+            Err(e) => tracing::warn!(error = %e, "Failed to serialize media metadata"),
+        }
+    }
+    if let Some(ttl) = item.ttl {
+        attrs.insert("ttl".to_string(), n(ttl));
+    }
+    if let Some(trashed_date) = item.trashed_date {
+        attrs.insert("trashed_date".to_string(), n(trashed_date));
     }
 
-    item
+    // Sparse indexes: live items carry children (+ media when applicable);
+    // trashed items carry only the trash key.
+    if item.trash {
+        attrs.insert("GSI4PK".to_string(), s(trash_gsi_pk(&item.owner_id)));
+        attrs.insert("GSI4SK".to_string(), s(trash_gsi_sk(item)));
+    } else {
+        attrs.insert("GSI1PK".to_string(), s(children_gsi_pk(&item.parent_id)));
+        attrs.insert("GSI1SK".to_string(), s(children_gsi_sk(item)));
+        if item.is_media() {
+            attrs.insert("GSI2PK".to_string(), s(media_gsi_pk(&item.owner_id)));
+            attrs.insert("GSI2SK".to_string(), s(media_gsi_sk(item)));
+        }
+    }
+
+    attrs
 }
 
-pub fn dynamo_item_to_view_link(
-    item: &HashMap<String, AttributeValue>,
-) -> Result<ViewLink, crate::error::StorageError> {
-    let viewer_id = item
-        .get("PK")
-        .and_then(|v| v.as_s().ok())
-        .and_then(|s| s.strip_prefix("USER#"))
-        .ok_or_else(|| crate::error::StorageError::DynamoDb {
-            context: "Missing or invalid PK".to_string(),
+fn required_str(
+    attrs: &HashMap<String, AttributeValue>,
+    key: &str,
+) -> Result<String, StorageError> {
+    attrs
+        .get(key)
+        .and_then(|value| value.as_s().ok())
+        .cloned()
+        .ok_or_else(|| StorageError::DynamoDb {
+            context: format!("Missing required attribute '{key}'"),
             source: None,
-        })?
-        .to_string();
+        })
+}
 
-    let resource_id = item
-        .get("resource_id")
-        .and_then(|v| v.as_s().ok())
-        .ok_or_else(|| crate::error::StorageError::DynamoDb {
-            context: "Missing resource_id".to_string(),
+fn optional_str(attrs: &HashMap<String, AttributeValue>, key: &str) -> Option<String> {
+    attrs.get(key).and_then(|value| value.as_s().ok()).cloned()
+}
+
+fn optional_i64(attrs: &HashMap<String, AttributeValue>, key: &str) -> Option<i64> {
+    attrs
+        .get(key)
+        .and_then(|value| value.as_n().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+}
+
+fn required_i64(attrs: &HashMap<String, AttributeValue>, key: &str) -> Result<i64, StorageError> {
+    optional_i64(attrs, key).ok_or_else(|| StorageError::DynamoDb {
+        context: format!("Missing required numeric attribute '{key}'"),
+        source: None,
+    })
+}
+
+fn optional_bool(attrs: &HashMap<String, AttributeValue>, key: &str) -> Option<bool> {
+    attrs
+        .get(key)
+        .and_then(|value| value.as_bool().ok())
+        .copied()
+}
+
+pub fn dynamo_item_to_item(attrs: &HashMap<String, AttributeValue>) -> Result<Item, StorageError> {
+    let kind =
+        ItemKind::parse(&required_str(attrs, "kind")?).ok_or_else(|| StorageError::DynamoDb {
+            context: "Invalid 'kind' attribute".to_string(),
             source: None,
-        })?
-        .to_string();
+        })?;
+    let created_date = required_i64(attrs, "created_date")?;
 
-    let owner_id = item
-        .get("owner_id")
-        .and_then(|v| v.as_s().ok())
-        .ok_or_else(|| crate::error::StorageError::DynamoDb {
-            context: "Missing owner_id".to_string(),
-            source: None,
-        })?
-        .to_string();
-
-    let grant_id = item
-        .get("grant_id")
-        .and_then(|v| v.as_s().ok())
-        .ok_or_else(|| crate::error::StorageError::DynamoDb {
-            context: "Missing grant_id".to_string(),
-            source: None,
-        })?
-        .to_string();
-
-    let created_date = item
-        .get("created_date")
-        .and_then(|v| v.as_n().ok())
-        .and_then(|n| n.parse::<i64>().ok())
-        .unwrap_or(0);
-
-    let folder_prefix = item
-        .get("folder_prefix")
-        .and_then(|v| v.as_s().ok())
-        .unwrap_or(&"".to_string())
-        .to_string();
-
-    let name = item
-        .get("name")
-        .and_then(|v| v.as_s().ok())
-        .unwrap_or(&"".to_string())
-        .to_string();
-
-    let media_type = item
-        .get("media_type")
-        .and_then(|v| v.as_s().ok())
-        .unwrap_or(&"".to_string())
-        .to_string();
-
-    let size_bytes = item
-        .get("size_bytes")
-        .and_then(|v| v.as_n().ok())
-        .and_then(|n| n.parse::<i64>().ok())
-        .unwrap_or(0);
-
-    let item_type = item
-        .get("item_type")
-        .and_then(|v| v.as_s().ok())
-        .unwrap_or(&"".to_string())
-        .to_string();
-
-    let resource_id = if item_type == "FOLDER_VIEW_LINK" {
-        let path = resource_id
-            .strip_prefix("FOLDER#")
-            .unwrap_or(&resource_id)
-            .to_string();
-        crate::service::models::ResourceId::Folder(path)
-    } else {
-        crate::service::models::ResourceId::File(resource_id)
+    let media_metadata = match optional_str(attrs, "media_metadata") {
+        Some(json) => serde_json::from_str(&json).map_err(|e| StorageError::DynamoDb {
+            context: "Invalid 'media_metadata' JSON".to_string(),
+            source: Some(e.into()),
+        })?,
+        None => None,
     };
 
-    Ok(ViewLink {
-        viewer_id,
-        resource_id,
-        owner_id,
-        grant_id,
+    Ok(Item {
+        item_id: required_str(attrs, "item_id")?,
+        kind,
+        parent_id: optional_str(attrs, "parent_id").unwrap_or_default(),
+        name: required_str(attrs, "name")?,
+        owner_id: required_str(attrs, "owner_id")?,
+        size_bytes: optional_i64(attrs, "size_bytes").unwrap_or(0),
+        media_type: MediaType::parse(
+            &optional_str(attrs, "media_type").unwrap_or_else(|| "Unknown".to_string()),
+        ),
+        content_type: optional_str(attrs, "content_type").unwrap_or_default(),
         created_date,
-        folder_prefix,
-        name,
-        media_type,
-        size_bytes,
+        sort_date: optional_i64(attrs, "sort_date").unwrap_or(created_date),
+        media_metadata,
+        thumbnail_ready: optional_bool(attrs, "thumbnail_ready").unwrap_or(false),
+        trash: optional_bool(attrs, "trash").unwrap_or(false),
+        ttl: optional_i64(attrs, "ttl"),
+        trashed_date: optional_i64(attrs, "trashed_date"),
+    })
+}
+
+#[must_use]
+pub fn grant_to_dynamo_item(grant: &Grant) -> HashMap<String, AttributeValue> {
+    let mut attrs = HashMap::new();
+
+    attrs.insert("PK".to_string(), s(owner_pk(&grant.owner_id)));
+    attrs.insert("SK".to_string(), s(format!("GRANT#{}", grant.grant_id)));
+    attrs.insert("item_type".to_string(), s("GRANT".to_string()));
+    attrs.insert("grant_id".to_string(), s(grant.grant_id.clone()));
+    attrs.insert("owner_id".to_string(), s(grant.owner_id.clone()));
+    attrs.insert("recipient_id".to_string(), s(grant.recipient_id.clone()));
+    attrs.insert(
+        "scope_type".to_string(),
+        s(grant.scope_type.as_str().to_string()),
+    );
+    if let Some(scope_id) = &grant.scope_id {
+        attrs.insert("scope_id".to_string(), s(scope_id.clone()));
+    }
+    attrs.insert(
+        "permission".to_string(),
+        s(grant.permission.as_str().to_string()),
+    );
+    attrs.insert("created_date".to_string(), n(grant.created_date));
+    attrs.insert(
+        "GSI3PK".to_string(),
+        s(shared_with_me_gsi_pk(&grant.recipient_id)),
+    );
+    attrs.insert("GSI3SK".to_string(), s(grant_gsi_sk(grant)));
+
+    attrs
+}
+
+pub fn dynamo_item_to_grant(
+    attrs: &HashMap<String, AttributeValue>,
+) -> Result<Grant, StorageError> {
+    let scope_type = ScopeType::parse(&required_str(attrs, "scope_type")?).ok_or_else(|| {
+        StorageError::DynamoDb {
+            context: "Invalid 'scope_type' attribute".to_string(),
+            source: None,
+        }
+    })?;
+    let permission = Permission::parse(&required_str(attrs, "permission")?).ok_or_else(|| {
+        StorageError::DynamoDb {
+            context: "Invalid 'permission' attribute".to_string(),
+            source: None,
+        }
+    })?;
+
+    Ok(Grant {
+        grant_id: required_str(attrs, "grant_id")?,
+        owner_id: required_str(attrs, "owner_id")?,
+        recipient_id: required_str(attrs, "recipient_id")?,
+        scope_type,
+        scope_id: optional_str(attrs, "scope_id"),
+        permission,
+        created_date: required_i64(attrs, "created_date")?,
+    })
+}
+
+#[must_use]
+pub fn intent_to_dynamo_item(intent: &Intent) -> HashMap<String, AttributeValue> {
+    let mut attrs = HashMap::new();
+
+    attrs.insert("PK".to_string(), s(intent_pk(&intent.item_id)));
+    attrs.insert("SK".to_string(), s("META".to_string()));
+    attrs.insert("item_type".to_string(), s("INTENT".to_string()));
+    attrs.insert("item_id".to_string(), s(intent.item_id.clone()));
+    attrs.insert("owner_id".to_string(), s(intent.owner_id.clone()));
+    attrs.insert("parent_id".to_string(), s(intent.parent_id.clone()));
+    attrs.insert("name".to_string(), s(intent.name.clone()));
+    attrs.insert("content_type".to_string(), s(intent.content_type.clone()));
+    attrs.insert("ttl".to_string(), n(intent.ttl));
+
+    attrs
+}
+
+pub fn dynamo_item_to_intent(
+    attrs: &HashMap<String, AttributeValue>,
+) -> Result<Intent, StorageError> {
+    Ok(Intent {
+        item_id: required_str(attrs, "item_id")?,
+        owner_id: required_str(attrs, "owner_id")?,
+        parent_id: required_str(attrs, "parent_id")?,
+        name: required_str(attrs, "name")?,
+        content_type: required_str(attrs, "content_type")?,
+        ttl: required_i64(attrs, "ttl")?,
     })
 }
 
@@ -281,19 +322,20 @@ pub fn json_to_dynamo_key(
 
 fn attribute_value_to_json(av: &AttributeValue) -> serde_json::Value {
     match av {
-        AttributeValue::S(s) => serde_json::Value::String(s.clone()),
-        AttributeValue::N(n) => serde_json::Value::String(n.clone()), // Keep numbers as strings to avoid precision loss
-        AttributeValue::Bool(b) => serde_json::Value::Bool(*b),
+        AttributeValue::S(value) => serde_json::Value::String(value.clone()),
+        // Numbers stay strings to avoid f64 precision loss on 13-digit dates.
+        AttributeValue::N(value) => serde_json::Value::String(value.clone()),
+        AttributeValue::Bool(value) => serde_json::Value::Bool(*value),
         AttributeValue::Null(_) => serde_json::Value::Null,
-        AttributeValue::M(m) => {
-            let mut map = serde_json::Map::new();
-            for (k, v) in m {
-                map.insert(k.clone(), attribute_value_to_json(v));
+        AttributeValue::M(map) => {
+            let mut object = serde_json::Map::new();
+            for (k, v) in map {
+                object.insert(k.clone(), attribute_value_to_json(v));
             }
-            serde_json::Value::Object(map)
+            serde_json::Value::Object(object)
         }
-        AttributeValue::L(l) => {
-            serde_json::Value::Array(l.iter().map(attribute_value_to_json).collect())
+        AttributeValue::L(list) => {
+            serde_json::Value::Array(list.iter().map(attribute_value_to_json).collect())
         }
         _ => serde_json::Value::Null,
     }
@@ -301,259 +343,246 @@ fn attribute_value_to_json(av: &AttributeValue) -> serde_json::Value {
 
 fn json_to_attribute_value(json: &serde_json::Value) -> Result<AttributeValue, anyhow::Error> {
     match json {
-        serde_json::Value::String(s) => Ok(AttributeValue::S(s.clone())),
-        serde_json::Value::Bool(b) => Ok(AttributeValue::Bool(*b)),
+        serde_json::Value::String(value) => Ok(AttributeValue::S(value.clone())),
+        serde_json::Value::Bool(value) => Ok(AttributeValue::Bool(*value)),
         serde_json::Value::Null => Ok(AttributeValue::Null(true)),
-        serde_json::Value::Object(m) => {
-            let mut map = HashMap::new();
-            for (k, v) in m {
-                map.insert(k.clone(), json_to_attribute_value(v)?);
+        serde_json::Value::Object(map) => {
+            let mut attributes = HashMap::new();
+            for (k, v) in map {
+                attributes.insert(k.clone(), json_to_attribute_value(v)?);
             }
-            Ok(AttributeValue::M(map))
+            Ok(AttributeValue::M(attributes))
         }
-        serde_json::Value::Array(l) => {
-            let mut list = Vec::new();
-            for v in l {
-                list.push(json_to_attribute_value(v)?);
+        serde_json::Value::Array(list) => {
+            let mut values = Vec::new();
+            for v in list {
+                values.push(json_to_attribute_value(v)?);
             }
-            Ok(AttributeValue::L(list))
+            Ok(AttributeValue::L(values))
         }
-        serde_json::Value::Number(n) => Ok(AttributeValue::N(n.to_string())),
+        serde_json::Value::Number(value) => Ok(AttributeValue::N(value.to_string())),
     }
 }
 
-pub fn dynamo_item_to_file(
-    item: &HashMap<String, AttributeValue>,
-) -> Result<File, crate::error::StorageError> {
-    let bucket_key = item
-        .get("bucket_key")
-        .and_then(|v| v.as_s().ok())
-        .ok_or_else(|| crate::error::StorageError::DynamoDb {
-            context: "Missing bucket_key".to_string(),
-            source: None,
-        })?
-        .to_string();
+fn s(value: String) -> AttributeValue {
+    AttributeValue::S(value)
+}
 
-    let bucket = item
-        .get("bucket")
-        .and_then(|v| v.as_s().ok())
-        .ok_or_else(|| crate::error::StorageError::DynamoDb {
-            context: "Missing bucket".to_string(),
-            source: None,
-        })?
-        .to_string();
-
-    let owner_id = item
-        .get("owner_id")
-        .and_then(|v| v.as_s().ok())
-        .ok_or_else(|| crate::error::StorageError::DynamoDb {
-            context: "Missing owner_id".to_string(),
-            source: None,
-        })?
-        .to_string();
-
-    let file_id = item
-        .get("resource_id")
-        .and_then(|v| v.as_s().ok())
-        .ok_or_else(|| crate::error::StorageError::DynamoDb {
-            context: "Missing resource_id".to_string(),
-            source: None,
-        })?
-        .to_string();
-
-    let file_name = item
-        .get("file_name")
-        .and_then(|v| v.as_s().ok())
-        .ok_or_else(|| crate::error::StorageError::DynamoDb {
-            context: "Missing file_name".to_string(),
-            source: None,
-        })?
-        .to_string();
-
-    let file_path = item
-        .get("file_path")
-        .and_then(|v| v.as_s().ok())
-        .ok_or_else(|| crate::error::StorageError::DynamoDb {
-            context: "Missing file_path".to_string(),
-            source: None,
-        })?
-        .to_string();
-
-    let folder_prefix = item
-        .get("folder_prefix")
-        .and_then(|v| v.as_s().ok())
-        .unwrap_or(&"".to_string())
-        .to_string();
-
-    let created_date = item
-        .get("created_date")
-        .and_then(|v| v.as_n().ok())
-        .and_then(|n| n.parse::<i64>().ok())
-        .unwrap_or(0);
-
-    let size_bytes = item
-        .get("size_bytes")
-        .and_then(|v| v.as_n().ok())
-        .and_then(|n| n.parse::<i64>().ok())
-        .unwrap_or(0);
-
-    let content_type = item
-        .get("content_type")
-        .and_then(|v| v.as_s().ok())
-        .unwrap_or(&"application/octet-stream".to_string())
-        .to_string();
-
-    let media_type_str = item
-        .get("media_type")
-        .and_then(|v| v.as_s().ok())
-        .unwrap_or(&"Unknown".to_string())
-        .to_string();
-
-    let media_type = match media_type_str.as_str() {
-        "Image" => crate::service::models::MediaType::Image,
-        "Video" => crate::service::models::MediaType::Video,
-        "Audio" => crate::service::models::MediaType::Audio,
-        "Document" => crate::service::models::MediaType::Document,
-        _ => crate::service::models::MediaType::Unknown,
-    };
-
-    let media_metadata = if let Some(meta_av) = item.get("MediaMetadata") {
-        if let Ok(meta_str) = meta_av.as_s() {
-            serde_json::from_str(meta_str).ok()
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    Ok(File {
-        bucket_key,
-        bucket,
-        owner_id,
-        file_id,
-        file_name,
-        file_path,
-        folder_prefix,
-        created_date,
-        size_bytes,
-        content_type,
-        media_type,
-        media_metadata,
-    })
+fn n(value: i64) -> AttributeValue {
+    AttributeValue::N(value.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::models::{
-        File, GpsCoordinates, ImageMetadata, MediaMetadata, MediaType, ResourceId, ViewLink,
-    };
-    use std::collections::HashMap;
+    use crate::service::models::metadata::tests::MetadataFixture;
 
-    #[test]
-    fn test_file_to_dynamo_and_back() {
-        let mut exif = HashMap::new();
-        exif.insert("Make".to_string(), "Canon".to_string());
+    const OWNER: &str = "550e8400-e29b-41d4-a716-446655440000";
+    const RECIPIENT: &str = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
 
-        let file = File {
-            bucket_key: "user123/photos/vacation.jpg".into(),
-            bucket: "test-bucket".into(),
-            owner_id: "user123".into(),
-            file_id: "sha256-hash-of-bucket+key".into(),
-            file_name: "vacation.jpg".into(),
-            file_path: "photos/vacation.jpg".into(),
-            folder_prefix: "photos/".into(),
-            created_date: 1700000000000,
-            size_bytes: 1048576,
-            content_type: "image/jpeg".into(),
-            media_type: MediaType::Image,
-            media_metadata: Some(MediaMetadata::Image(ImageMetadata {
-                width: 1920,
-                height: 1080,
-                exif: Some(exif),
-                gps: Some(GpsCoordinates {
-                    latitude: 37.7749,
-                    longitude: -122.4194,
-                    altitude: Some(30.0),
-                }),
-            })),
-        };
-
-        let item = file_to_dynamo_item(&file);
-        let result = dynamo_item_to_file(&item).unwrap();
-
-        assert_eq!(result, file);
+    fn file_item(content_type: &str, name: &str) -> Item {
+        Item::new_file(
+            "i1".into(),
+            "f1".into(),
+            name.into(),
+            OWNER.into(),
+            content_type.into(),
+            1024,
+        )
     }
 
     #[test]
-    fn test_view_link_file_to_dynamo_and_back() {
-        let view_link = ViewLink {
-            viewer_id: "user123".into(),
-            resource_id: ResourceId::File("some-file-id".to_string()),
-            owner_id: "user123".into(),
-            grant_id: "OWNER".into(),
-            created_date: 1700000000000,
-            folder_prefix: "photos/".into(),
-            name: "photo.jpg".into(),
-            media_type: "Image".into(),
-            size_bytes: 1048576,
-        };
+    fn test_file_item_roundtrip_preserves_metadata() {
+        let mut item = file_item("image/jpeg", "cat.jpg");
+        item.media_metadata = Some(MetadataFixture::image());
+        item.thumbnail_ready = true;
+        item.sort_date = 1_600_000_000_000;
 
-        let item = view_link_to_dynamo_item(&view_link);
-        let result = dynamo_item_to_view_link(&item).unwrap();
+        let attrs = item_to_dynamo_item(&item);
+        assert_eq!(attrs["PK"].as_s().unwrap(), "ITEM#i1");
+        assert_eq!(attrs["SK"].as_s().unwrap(), "META");
+        assert_eq!(attrs["item_type"].as_s().unwrap(), "ITEM");
 
-        assert_eq!(result, view_link);
+        let result = dynamo_item_to_item(&attrs).unwrap();
+        assert_eq!(result, item);
     }
 
     #[test]
-    fn test_view_link_folder_to_dynamo_and_back() {
-        let view_link = ViewLink {
-            viewer_id: "user123".into(),
-            resource_id: ResourceId::Folder("some/path/".to_string()),
-            owner_id: "user123".into(),
-            grant_id: "OWNER".into(),
-            created_date: 1700000000000,
-            folder_prefix: "some/".into(),
-            name: "path".into(),
-            media_type: "Folder".into(),
-            size_bytes: 0,
-        };
+    fn test_folder_item_roundtrip_has_no_media_keys() {
+        let folder = Item::new_folder(
+            "f1".into(),
+            Item::root_parent_id(OWNER),
+            "photos".into(),
+            OWNER.into(),
+        );
 
-        let item = view_link_to_dynamo_item(&view_link);
-        let result = dynamo_item_to_view_link(&item).unwrap();
-
-        assert_eq!(result, view_link);
+        let attrs = item_to_dynamo_item(&folder);
+        assert!(!attrs.contains_key("GSI2PK"), "folders are not media");
+        assert_eq!(
+            dynamo_item_to_item(&attrs).unwrap(),
+            folder,
+            "folders round-trip"
+        );
     }
 
     #[test]
-    fn test_dynamo_key_json_roundtrip() {
+    fn test_children_gsi_key_sorts_folders_first() {
+        let folder = Item::new_folder("f1".into(), "root".into(), "zebra".into(), OWNER.into());
+        let mut file = file_item("image/jpeg", "a.jpg");
+        file.created_date = 1_000;
+
+        let folder_sk = children_gsi_sk(&folder);
+        let file_sk = children_gsi_sk(&file);
+
+        assert!(folder_sk.starts_with("0#zebra#"), "{folder_sk}");
+        assert!(file_sk.starts_with('1'), "{file_sk}");
+        assert!(folder_sk < file_sk, "rank 0 sorts before rank 1");
+    }
+
+    #[test]
+    fn test_children_gsi_key_inverts_created_date_for_files() {
+        let mut newer = file_item("image/jpeg", "new.jpg");
+        newer.item_id = "new".into();
+        newer.created_date = 2_000;
+        let mut older = file_item("image/jpeg", "old.jpg");
+        older.item_id = "old".into();
+        older.created_date = 1_000;
+
+        // Ascending scan must yield newest-first: older gets the larger SK.
+        assert!(children_gsi_sk(&newer) < children_gsi_sk(&older));
+
+        let newer_sk = children_gsi_sk(&newer);
+        let inverted = newer_sk.split('#').nth(1).unwrap();
+        assert_eq!(inverted.len(), 13, "sort key must be zero-padded");
+    }
+
+    #[test]
+    fn test_media_keys_only_for_images_and_videos() {
+        for (content_type, has_media) in [
+            ("image/png", true),
+            ("video/mp4", true),
+            ("audio/mpeg", false),
+            ("application/pdf", false),
+        ] {
+            let attrs = item_to_dynamo_item(&file_item(content_type, "x"));
+            assert_eq!(attrs.contains_key("GSI2PK"), has_media, "{content_type}");
+        }
+    }
+
+    #[test]
+    fn test_media_and_trash_gsi_keys_are_zero_padded() {
+        let mut item = file_item("image/png", "x.png");
+        item.sort_date = 1_700_000_000_000;
+        item.trashed_date = Some(1_700_000_000_001);
+
+        let attrs = item_to_dynamo_item(&item);
+        assert_eq!(
+            attrs["GSI2PK"].as_s().unwrap(),
+            &format!("OWNER#{OWNER}#MEDIA")
+        );
+        assert_eq!(attrs["GSI2SK"].as_s().unwrap(), "1700000000000#i1");
+
+        let trashed = Item {
+            trash: true,
+            ..item
+        };
+        let attrs = item_to_dynamo_item(&trashed);
+        assert_eq!(attrs["GSI4PK"].as_s().unwrap(), &format!("TRASH#{OWNER}"));
+        assert_eq!(attrs["GSI4SK"].as_s().unwrap(), "1700000000001#i1");
+    }
+
+    #[test]
+    fn test_trashed_item_drops_children_and_media_keys() {
+        let trashed = Item {
+            trash: true,
+            ttl: Some(1_800_000_000_000),
+            trashed_date: Some(1_700_000_000_000),
+            ..file_item("image/png", "x.png")
+        };
+
+        let attrs = item_to_dynamo_item(&trashed);
+        assert!(!attrs.contains_key("GSI1PK"), "trashed items leave browse");
+        assert!(
+            !attrs.contains_key("GSI2PK"),
+            "trashed items leave timeline"
+        );
+        assert!(attrs.contains_key("GSI4PK"));
+    }
+
+    #[test]
+    fn test_live_item_has_no_trash_keys() {
+        let attrs = item_to_dynamo_item(&file_item("image/png", "x.png"));
+        assert!(!attrs.contains_key("GSI4PK"));
+        assert!(!attrs.contains_key("ttl"));
+        assert!(!attrs.contains_key("trashed_date"));
+    }
+
+    #[test]
+    fn test_missing_required_attribute_is_an_error() {
+        let mut attrs = item_to_dynamo_item(&file_item("image/png", "x.png"));
+        attrs.remove("name");
+
+        let error = dynamo_item_to_item(&attrs).unwrap_err();
+        assert!(matches!(error, StorageError::DynamoDb { .. }));
+    }
+
+    #[test]
+    fn test_grant_roundtrip_library_scope() {
+        let grant = Grant::library(OWNER.into(), RECIPIENT.into(), Permission::ReadWrite);
+        let attrs = grant_to_dynamo_item(&grant);
+
+        assert_eq!(attrs["PK"].as_s().unwrap(), &format!("OWNER#{OWNER}"));
+        assert_eq!(
+            attrs["SK"].as_s().unwrap(),
+            &format!("GRANT#{}", grant.grant_id)
+        );
+        assert_eq!(
+            attrs["GSI3PK"].as_s().unwrap(),
+            &format!("RECIPIENT#{RECIPIENT}")
+        );
+        assert!(!attrs.contains_key("scope_id"), "library scope has no id");
+        assert_eq!(dynamo_item_to_grant(&attrs).unwrap(), grant);
+    }
+
+    #[test]
+    fn test_grant_roundtrip_folder_scope() {
+        let grant = Grant::folder(
+            OWNER.into(),
+            RECIPIENT.into(),
+            "folder-1".into(),
+            Permission::Read,
+        );
+        let attrs = grant_to_dynamo_item(&grant);
+        assert_eq!(attrs["scope_id"].as_s().unwrap(), "folder-1");
+        assert_eq!(dynamo_item_to_grant(&attrs).unwrap(), grant);
+    }
+
+    #[test]
+    fn test_intent_roundtrip() {
+        let intent = Intent::new(
+            "i1".into(),
+            OWNER.into(),
+            "f1".into(),
+            "cat.jpg".into(),
+            "image/jpeg".into(),
+        );
+        let attrs = intent_to_dynamo_item(&intent);
+
+        assert_eq!(attrs["PK"].as_s().unwrap(), "INTENT#i1");
+        assert!(attrs.contains_key("ttl"));
+        assert_eq!(dynamo_item_to_intent(&attrs).unwrap(), intent);
+    }
+
+    #[test]
+    fn test_cursor_key_roundtrip() {
         let mut key = HashMap::new();
-        key.insert(
-            "PK".to_string(),
-            AttributeValue::S("USER#user123".to_string()),
-        );
-        key.insert(
-            "SK".to_string(),
-            AttributeValue::S("FILE#photos/vacation.jpg".to_string()),
-        );
-        key.insert("is_public".to_string(), AttributeValue::Bool(true));
-        key.insert("version".to_string(), AttributeValue::N("42".to_string()));
+        key.insert("PK".to_string(), s("ITEM#i1".into()));
+        key.insert("SK".to_string(), s("META".into()));
+        key.insert("GSI1SK".to_string(), s("1#0000000001000#i1".into()));
 
         let json = dynamo_key_to_json(&key);
         let result = json_to_dynamo_key(&json).unwrap();
 
-        // DynamoDB numbers are preserved as strings in JSON (to avoid precision loss),
-        // so N round-trips as S. Compare string representations.
-        assert_eq!(key.len(), result.len());
-        for (k, v) in &key {
-            let rv = result.get(k).unwrap();
-            match (v, rv) {
-                (AttributeValue::S(a), AttributeValue::S(b)) => assert_eq!(a, b),
-                (AttributeValue::N(a), AttributeValue::S(b)) => assert_eq!(a, b),
-                (AttributeValue::Bool(a), AttributeValue::Bool(b)) => assert_eq!(a, b),
-                _ => panic!("Mismatched attribute types for key: {}", k),
-            }
-        }
+        assert_eq!(key, result);
     }
 }

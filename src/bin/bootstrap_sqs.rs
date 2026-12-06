@@ -2,8 +2,9 @@ use from_the_hart_storage::{
     config,
     handler::sqs::worker,
     logging,
-    repository::{dynamodb::DynamoDbRepository, s3::S3Repository},
-    service::metadata::MetadataService,
+    repository::{dynamodb::DynamoDbRepository, s3::S3Repository, sqs::SqsRepository},
+    service::{metadata::MetadataService, thumbnail::ThumbnailService},
+    state::AppState,
 };
 
 use aws_lambda_events::event::sqs::SqsEvent;
@@ -24,11 +25,22 @@ async fn main() -> Result<(), Error> {
     );
 
     let s3_repo = Arc::new(S3Repository::new().await);
+    let queue_repo = Arc::new(SqsRepository::new().await);
     let ddb_repo = Arc::new(DynamoDbRepository::new().await);
     let metadata_service = Arc::new(MetadataService::new());
+    let thumbnail_service = Arc::new(ThumbnailService::new());
 
-    let state = from_the_hart_storage::state::AppState::new(ddb_repo)
-        .with_sqs(Some(s3_repo), Some(metadata_service));
+    let bucket = config::config()
+        .s3
+        .as_ref()
+        .map(|s3| s3.bucket.clone())
+        .expect("APP_S3_BUCKET is required");
+    let thumbnail_queue_url = config::config().thumbnail_queue_url.clone();
+
+    let state = AppState::new(ddb_repo)
+        .with_storage(s3_repo, bucket)
+        .with_queue(queue_repo, thumbnail_queue_url)
+        .with_sqs(metadata_service, thumbnail_service);
 
     run(service_fn(move |event: LambdaEvent<SqsEvent>| {
         let state = state.clone();

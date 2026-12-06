@@ -44,3 +44,19 @@ resource "aws_lambda_event_source_mapping" "this" {
     maximum_concurrency = var.event_source_max_concurrency
   }
 }
+
+resource "aws_lambda_event_source_mapping" "secondary" {
+  count = var.secondary_event_source_arn != null ? 1 : 0
+
+  event_source_arn = var.secondary_event_source_arn
+  function_name    = aws_lambda_function.this.arn
+
+  batch_size                         = var.secondary_event_source_batch_size
+  maximum_batching_window_in_seconds = var.secondary_event_source_batching_window
+
+  function_response_types = ["ReportBatchItemFailures"]
+
+  scaling_config {
+    maximum_concurrency = var.secondary_event_source_max_concurrency
+  }
+}

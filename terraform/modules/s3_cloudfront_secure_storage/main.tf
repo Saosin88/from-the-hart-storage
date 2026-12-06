@@ -28,6 +28,20 @@ resource "aws_s3_bucket_public_access_block" "storage" {
   restrict_public_buckets = true
 }
 
+resource "aws_s3_bucket_cors_configuration" "storage" {
+  bucket = aws_s3_bucket.storage.id
+
+  cors_rule {
+    id = "browser-presigned-access"
+
+    allowed_origins = var.cors_allowed_origins
+    allowed_methods = ["GET", "PUT"]
+    allowed_headers = ["*"]
+    expose_headers  = ["ETag"]
+    max_age_seconds = 3000
+  }
+}
+
 resource "aws_s3_bucket_policy" "storage" {
   bucket = aws_s3_bucket.storage.id
   policy = data.aws_iam_policy_document.s3_policy.json

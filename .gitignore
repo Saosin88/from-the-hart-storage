@@ -21,6 +21,7 @@ override.tf.json
 .idea/
 .vscode/
 .zed/
+.pi/
 *.swp
 *.swo
 *~

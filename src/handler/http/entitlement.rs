@@ -194,9 +194,11 @@ mod tests {
             source: Some(anyhow::anyhow!("bad token")),
         });
 
-        assert_eq!(
-            serde_json::to_string(&HttpError::unauthorized().response).unwrap(),
-            serde_json::to_string(&from_jwt_parse.response).unwrap()
-        );
+        let mut unauthorized = HttpError::unauthorized().response.error;
+        unauthorized.request_id = "normalized".to_string();
+        let mut mapped = from_jwt_parse.response.error;
+        mapped.request_id = "normalized".to_string();
+
+        assert_eq!(unauthorized, mapped);
     }
 }

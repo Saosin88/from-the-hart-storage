@@ -1,6 +1,9 @@
-#[cfg(feature = "sqs")]
-pub mod create;
-
+pub mod bulk;
+pub mod delete;
 pub mod get;
+#[cfg(feature = "sqs")]
+pub mod index;
 pub mod list;
-pub mod utils;
+pub mod media;
+pub mod rename;
+pub mod trash;

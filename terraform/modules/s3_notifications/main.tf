@@ -14,6 +14,20 @@ resource "aws_sqs_queue" "dlq" {
   visibility_timeout_seconds = 360
 }
 
+resource "aws_cloudwatch_metric_alarm" "dlq_depth" {
+  alarm_name          = "${var.name_prefix}-s3-events-dlq-not-empty"
+  alarm_description   = "S3 event poison messages reached the DLQ — inspect and redrive."
+  namespace           = "AWS/SQS"
+  metric_name         = "ApproximateNumberOfMessagesVisible"
+  statistic           = "Maximum"
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 0
+  period              = 300
+  evaluation_periods  = 1
+  treat_missing_data  = "notBreaching"
+  dimensions          = { QueueName = aws_sqs_queue.dlq.name }
+}
+
 resource "aws_sqs_queue_policy" "allow_s3" {
   queue_url = aws_sqs_queue.main.id
   policy = jsonencode({

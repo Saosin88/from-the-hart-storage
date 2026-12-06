@@ -1,22 +1,34 @@
-use crate::repository::DynamoDbRepositoryTrait;
+use crate::repository::{DynamoDbRepositoryTrait, S3RepositoryTrait};
 use std::sync::Arc;
 
 #[cfg(feature = "sqs")]
-use crate::repository::S3RepositoryTrait;
+use crate::repository::QueueRepositoryTrait;
 
 #[cfg(feature = "sqs")]
 use crate::service::metadata::MetadataServiceTrait;
+
+#[cfg(feature = "sqs")]
+use crate::service::thumbnail::ThumbnailServiceTrait;
 
 #[cfg(feature = "http")]
 use crate::service::access::CloudFrontSigner;
 
 #[derive(Clone)]
 pub struct AppState {
-    #[cfg(feature = "sqs")]
-    pub s3_repository: Option<Arc<dyn S3RepositoryTrait>>,
     pub dynamo_db_repository: Arc<dyn DynamoDbRepositoryTrait>,
+    /// S3 access for presigning uploads, deleting objects, and writing thumbnails.
+    pub s3_repository: Option<Arc<dyn S3RepositoryTrait>>,
+    /// Object store bucket holding every item (`{owner_id}/{item_id}`).
+    pub bucket: Option<String>,
+    /// Outbound queue for thumbnail jobs (SQS worker).
+    #[cfg(feature = "sqs")]
+    pub queue_repository: Option<Arc<dyn QueueRepositoryTrait>>,
+    #[cfg(feature = "sqs")]
+    pub thumbnail_queue_url: Option<String>,
     #[cfg(feature = "sqs")]
     pub metadata_service: Option<Arc<dyn MetadataServiceTrait>>,
+    #[cfg(feature = "sqs")]
+    pub thumbnail_service: Option<Arc<dyn ThumbnailServiceTrait>>,
     #[cfg(feature = "http")]
     pub cloudfront_signer: Option<Arc<CloudFrontSigner>>,
     #[cfg(feature = "http")]
@@ -26,15 +38,21 @@ pub struct AppState {
 
 impl AppState {
     /// Create the always-required core state; add domain-specific state via
-    /// [`AppState::with_sqs`] and [`AppState::with_http`].
+    /// [`AppState::with_storage`], [`AppState::with_sqs`], and [`AppState::with_http`].
     #[must_use]
     pub fn new(dynamo_db_repository: Arc<dyn DynamoDbRepositoryTrait>) -> Self {
         Self {
-            #[cfg(feature = "sqs")]
-            s3_repository: None,
             dynamo_db_repository,
+            s3_repository: None,
+            bucket: None,
+            #[cfg(feature = "sqs")]
+            queue_repository: None,
+            #[cfg(feature = "sqs")]
+            thumbnail_queue_url: None,
             #[cfg(feature = "sqs")]
             metadata_service: None,
+            #[cfg(feature = "sqs")]
+            thumbnail_service: None,
             #[cfg(feature = "http")]
             cloudfront_signer: None,
             #[cfg(feature = "http")]
@@ -43,15 +61,38 @@ impl AppState {
         }
     }
 
+    #[must_use]
+    pub fn with_storage(
+        mut self,
+        s3_repository: Arc<dyn S3RepositoryTrait>,
+        bucket: String,
+    ) -> Self {
+        self.s3_repository = Some(s3_repository);
+        self.bucket = Some(bucket);
+        self
+    }
+
+    #[cfg(feature = "sqs")]
+    #[must_use]
+    pub fn with_queue(
+        mut self,
+        queue_repository: Arc<dyn QueueRepositoryTrait>,
+        thumbnail_queue_url: Option<String>,
+    ) -> Self {
+        self.queue_repository = Some(queue_repository);
+        self.thumbnail_queue_url = thumbnail_queue_url;
+        self
+    }
+
     #[cfg(feature = "sqs")]
     #[must_use]
     pub fn with_sqs(
         mut self,
-        s3_repository: Option<Arc<dyn S3RepositoryTrait>>,
-        metadata_service: Option<Arc<dyn MetadataServiceTrait>>,
+        metadata_service: Arc<dyn MetadataServiceTrait>,
+        thumbnail_service: Arc<dyn ThumbnailServiceTrait>,
     ) -> Self {
-        self.s3_repository = s3_repository;
-        self.metadata_service = metadata_service;
+        self.metadata_service = Some(metadata_service);
+        self.thumbnail_service = Some(thumbnail_service);
         self
     }
 

@@ -1,286 +1,190 @@
 use crate::error::StorageError;
 use crate::repository::DynamoDbRepositoryTrait;
-use crate::service::file::utils::get_parent_folder_path;
-use crate::service::models::ViewLink;
+use crate::service::models::Item;
+use crate::utils::string::validate_name;
+use uuid::Uuid;
 
-fn validate_folder_path(folder_path: &str) -> Result<(), StorageError> {
-    if !folder_path.ends_with('/') {
+/// How many children are inspected when checking whether the folder already
+/// exists. Name uniqueness is best-effort (AC-07), so first-page lookup is
+/// enough; a name beyond the page is treated as new.
+const IDEMPOTENCY_SCAN_LIMIT: i32 = 100;
+
+async fn resolve_parent(
+    repo: &(impl DynamoDbRepositoryTrait + ?Sized),
+    owner_id: &str,
+    parent_id: Option<&str>,
+) -> Result<String, StorageError> {
+    let Some(parent_id) = parent_id else {
+        return Ok(Item::root_parent_id(owner_id));
+    };
+
+    let parent = repo
+        .get_item(parent_id)
+        .await?
+        .filter(|parent| parent.owner_id == owner_id && !parent.trash)
+        .ok_or_else(|| StorageError::NotFound {
+            context: format!("parent folder {parent_id} not found"),
+        })?;
+
+    if !parent.is_folder() {
         return Err(StorageError::InvalidRequest {
-            context: format!("Folder path '{folder_path}' must end with '/'"),
+            context: "parent_id must reference a folder".to_string(),
             source: None,
         });
     }
 
-    if folder_path.starts_with('/') {
-        return Err(StorageError::InvalidRequest {
-            context: format!("Folder path '{folder_path}' must not start with '/'"),
-            source: None,
-        });
-    }
-
-    if folder_path.contains("//") {
-        return Err(StorageError::InvalidRequest {
-            context: format!("Folder path '{folder_path}' must not contain '//' sequences"),
-            source: None,
-        });
-    }
-
-    let segments: Vec<&str> = folder_path
-        .trim_end_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    for segment in &segments {
-        if *segment == "." || *segment == ".." {
-            return Err(StorageError::InvalidRequest {
-                context: format!(
-                    "Folder path '{folder_path}' must not contain '.' or '..' segments"
-                ),
-                source: None,
-            });
-        }
-    }
-
-    Ok(())
+    Ok(parent.item_id)
 }
 
+/// Create a folder under `parent_id` (or the library root). Idempotent: an
+/// existing folder with the same name in the same parent is returned as-is.
 pub async fn create_folder(
-    repo: &dyn DynamoDbRepositoryTrait,
+    repo: &(impl DynamoDbRepositoryTrait + ?Sized),
     owner_id: &str,
-    folder_path: &str,
-) -> Result<ViewLink, StorageError> {
-    validate_folder_path(folder_path)?;
+    parent_id: Option<&str>,
+    name: &str,
+) -> Result<Item, StorageError> {
+    validate_name(name)?;
+    let parent_id = resolve_parent(repo, owner_id, parent_id).await?;
 
-    if repo.folder_exists(owner_id, folder_path).await? {
-        return repo.create_folder(owner_id, folder_path).await;
+    let (siblings, _) = repo
+        .query_children(&parent_id, IDEMPOTENCY_SCAN_LIMIT, None)
+        .await?;
+
+    if let Some(existing) = siblings
+        .into_iter()
+        .find(|item| item.name == name && item.is_folder() && item.owner_id == owner_id)
+    {
+        return Ok(existing);
     }
 
-    let parent_path = get_parent_folder_path(folder_path);
-    if !parent_path.is_empty() {
-        let parent_exists = repo.folder_exists(owner_id, &parent_path).await?;
-        if !parent_exists {
-            return Err(StorageError::NotFound {
-                context: format!("Parent folder '{}' does not exist", parent_path),
-            });
-        }
-    }
+    let folder = Item::new_folder(
+        Uuid::new_v4().to_string(),
+        parent_id,
+        name.to_string(),
+        owner_id.to_string(),
+    );
 
-    repo.create_folder(owner_id, folder_path).await
+    repo.put_item(&folder).await?;
+    Ok(folder)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::repository::mock::MockDynamoDbRepository;
-    use crate::service::file::utils::get_folder_name;
-    use crate::utils::time;
 
-    fn mock_view_link(owner_id: &str, folder_path: &str) -> ViewLink {
-        use crate::service::models::ResourceId;
-        ViewLink {
-            viewer_id: owner_id.into(),
-            resource_id: ResourceId::Folder(folder_path.into()),
-            owner_id: owner_id.into(),
-            grant_id: "OWNER".into(),
-            created_date: time::now_as_unix_millis(),
-            folder_prefix: get_parent_folder_path(folder_path),
-            name: get_folder_name(folder_path),
-            media_type: "Folder".into(),
-            size_bytes: 0,
-        }
-    }
+    const OWNER: &str = "550e8400-e29b-41d4-a716-446655440000";
+    const OTHER_OWNER: &str = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
 
-    #[test]
-    fn test_validate_folder_path_valid_root() {
-        assert!(validate_folder_path("media/").is_ok());
-    }
+    #[tokio::test]
+    async fn test_create_root_folder_uses_owner_root_parent() {
+        let repo = MockDynamoDbRepository::new().with_query_children_response(Ok((vec![], None)));
 
-    #[test]
-    fn test_validate_folder_path_valid_nested() {
-        assert!(validate_folder_path("media/photos/2024/").is_ok());
-    }
+        let folder = create_folder(&repo, OWNER, None, "media").await.unwrap();
 
-    #[test]
-    fn test_validate_folder_path_missing_trailing_slash() {
-        let result = validate_folder_path("media");
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            StorageError::InvalidRequest { context, .. } => {
-                assert!(context.contains("must end with '/'"));
-            }
-            _ => panic!("Expected InvalidRequest error"),
-        }
-    }
-
-    #[test]
-    fn test_validate_folder_path_leading_slash() {
-        let result = validate_folder_path("/media/");
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            StorageError::InvalidRequest { context, .. } => {
-                assert!(context.contains("must not start with '/'"));
-            }
-            _ => panic!("Expected InvalidRequest error"),
-        }
-    }
-
-    #[test]
-    fn test_validate_folder_path_double_slash() {
-        let result = validate_folder_path("media//photos/");
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            StorageError::InvalidRequest { context, .. } => {
-                assert!(context.contains("must not contain '//' sequences"));
-            }
-            _ => panic!("Expected InvalidRequest error"),
-        }
-    }
-
-    #[test]
-    fn test_validate_folder_path_dot_segment() {
-        let result = validate_folder_path("media/./photos/");
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            StorageError::InvalidRequest { context, .. } => {
-                assert!(context.contains("must not contain '.' or '..'"));
-            }
-            _ => panic!("Expected InvalidRequest error"),
-        }
-    }
-
-    #[test]
-    fn test_validate_folder_path_dotdot_segment() {
-        let result = validate_folder_path("media/../photos/");
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            StorageError::InvalidRequest { context, .. } => {
-                assert!(context.contains("must not contain '.' or '..'"));
-            }
-            _ => panic!("Expected InvalidRequest error"),
-        }
+        assert_eq!(folder.parent_id, format!("ROOT#{OWNER}"));
+        assert_eq!(folder.name, "media");
+        assert_eq!(folder.size_bytes, 0);
+        assert!(folder.is_folder());
+        assert_eq!(repo.query_children_calls()[0].0, format!("ROOT#{OWNER}"));
+        assert_eq!(repo.put_item_calls().len(), 1);
     }
 
     #[tokio::test]
-    async fn test_create_folder_root_level_success() {
-        let mock_repo = MockDynamoDbRepository::new()
-            .with_folder_exists_response(Ok(false))
-            .with_create_folder_response(Ok(mock_view_link("user123", "media/")));
+    async fn test_create_nested_folder_under_existing_parent() {
+        let repo = MockDynamoDbRepository::new()
+            .with_get_item_response(Ok(Some(Item::new_folder(
+                "f1".into(),
+                format!("ROOT#{OWNER}"),
+                "media".into(),
+                OWNER.into(),
+            ))))
+            .with_query_children_response(Ok((vec![], None)));
 
-        let result = create_folder(&mock_repo, "user123", "media/").await;
+        let folder = create_folder(&repo, OWNER, Some("f1"), "photos")
+            .await
+            .unwrap();
 
-        assert!(result.is_ok());
-        let view_link = result.unwrap();
-        assert_eq!(view_link.resource_id.as_str(), "media/");
-        assert_eq!(&*view_link.name, "media");
-        assert!(view_link.is_folder());
-
-        let folder_exists_calls = mock_repo.folder_exists_calls();
-        assert_eq!(folder_exists_calls.len(), 1);
-        assert_eq!(folder_exists_calls[0].0, "user123");
-        assert_eq!(folder_exists_calls[0].1, "media/");
-
-        let create_calls = mock_repo.create_folder_calls();
-        assert_eq!(create_calls.len(), 1);
-        assert_eq!(create_calls[0].0, "user123");
-        assert_eq!(create_calls[0].1, "media/");
+        assert_eq!(folder.parent_id, "f1");
     }
 
     #[tokio::test]
-    async fn test_create_folder_nested_parent_missing() {
-        let mock_repo = MockDynamoDbRepository::new();
+    async fn test_create_folder_is_idempotent() {
+        let existing = Item::new_folder(
+            "f1".into(),
+            Item::root_parent_id(OWNER),
+            "media".into(),
+            OWNER.into(),
+        );
+        let repo = MockDynamoDbRepository::new()
+            .with_query_children_response(Ok((vec![existing.clone()], None)));
 
-        let result = create_folder(&mock_repo, "user123", "media/photos/").await;
+        let folder = create_folder(&repo, OWNER, None, "media").await.unwrap();
 
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            StorageError::NotFound { context } => {
-                assert!(context.contains("Parent folder 'media/' does not exist"));
-            }
-            _ => panic!("Expected NotFound error"),
-        }
-
-        let folder_exists_calls = mock_repo.folder_exists_calls();
-        assert_eq!(folder_exists_calls.len(), 2);
-        assert_eq!(folder_exists_calls[0].1, "media/photos/");
-        assert_eq!(folder_exists_calls[1].1, "media/");
+        assert_eq!(folder, existing);
+        assert!(
+            repo.put_item_calls().is_empty(),
+            "existing folder is not rewritten"
+        );
     }
 
     #[tokio::test]
-    async fn test_create_folder_idempotent() {
-        let mock_repo = MockDynamoDbRepository::new()
-            .with_folder_exists_response(Ok(true))
-            .with_create_folder_response(Ok(mock_view_link("user123", "media/")));
+    async fn test_missing_parent_is_not_found() {
+        let repo = MockDynamoDbRepository::new().with_get_item_response(Ok(None));
 
-        let result = create_folder(&mock_repo, "user123", "media/").await;
+        let error = create_folder(&repo, OWNER, Some("nope"), "photos")
+            .await
+            .unwrap_err();
 
-        assert!(result.is_ok());
-
-        let folder_exists_calls = mock_repo.folder_exists_calls();
-        assert_eq!(folder_exists_calls.len(), 1);
-
-        let create_calls = mock_repo.create_folder_calls();
-        assert_eq!(create_calls.len(), 1);
+        assert!(matches!(error, StorageError::NotFound { .. }));
+        assert!(repo.put_item_calls().is_empty());
     }
 
     #[tokio::test]
-    async fn test_create_folder_invalid_path_no_trailing_slash() {
-        let mock_repo = MockDynamoDbRepository::new();
+    async fn test_foreign_parent_is_not_found() {
+        let repo =
+            MockDynamoDbRepository::new().with_get_item_response(Ok(Some(Item::new_folder(
+                "f1".into(),
+                format!("ROOT#{OTHER_OWNER}"),
+                "theirs".into(),
+                OTHER_OWNER.into(),
+            ))));
 
-        let result = create_folder(&mock_repo, "user123", "media").await;
-
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            StorageError::InvalidRequest { .. } => {}
-            _ => panic!("Expected InvalidRequest error"),
-        }
-
-        let folder_exists_calls = mock_repo.folder_exists_calls();
-        assert_eq!(folder_exists_calls.len(), 0);
+        let error = create_folder(&repo, OWNER, Some("f1"), "photos")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StorageError::NotFound { .. }));
     }
 
     #[tokio::test]
-    async fn test_create_folder_invalid_path_leading_slash() {
-        let mock_repo = MockDynamoDbRepository::new();
+    async fn test_parent_must_be_a_folder() {
+        let repo = MockDynamoDbRepository::new().with_get_item_response(Ok(Some(Item::new_file(
+            "i1".into(),
+            "f1".into(),
+            "cat.jpg".into(),
+            OWNER.into(),
+            "image/jpeg".into(),
+            1,
+        ))));
 
-        let result = create_folder(&mock_repo, "user123", "/media/").await;
-
-        assert!(result.is_err());
+        let error = create_folder(&repo, OWNER, Some("i1"), "photos")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StorageError::InvalidRequest { .. }));
     }
 
     #[tokio::test]
-    async fn test_create_folder_invalid_path_double_slash() {
-        let mock_repo = MockDynamoDbRepository::new();
+    async fn test_invalid_name_is_rejected_before_any_query() {
+        let repo = MockDynamoDbRepository::new();
+        repo.set_strict_mode(true);
 
-        let result = create_folder(&mock_repo, "user123", "media//photos/").await;
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_create_folder_invalid_path_traversal() {
-        let mock_repo = MockDynamoDbRepository::new();
-
-        let result = create_folder(&mock_repo, "user123", "media/../photos/").await;
-
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_create_folder_repository_error() {
-        let mock_repo = MockDynamoDbRepository::new().with_folder_exists_response(Err(
-            StorageError::DynamoDb {
-                context: "Database error".to_string(),
-                source: Some(anyhow::anyhow!("Connection failed")),
-            },
-        ));
-
-        let result = create_folder(&mock_repo, "user123", "media/").await;
-
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            StorageError::DynamoDb { .. } => {}
-            _ => panic!("Expected DynamoDb error"),
+        for name in ["", "..", "a/b", " padded"] {
+            let error = create_folder(&repo, OWNER, None, name).await.unwrap_err();
+            assert!(
+                matches!(error, StorageError::InvalidRequest { .. }),
+                "{name:?}"
+            );
         }
     }
 }

@@ -70,6 +70,13 @@ pub enum StorageError {
         source: anyhow::Error,
     },
 
+    #[error("Thumbnail generation error: {context}")]
+    Thumbnail {
+        context: String,
+        #[source]
+        source: Option<anyhow::Error>,
+    },
+
     #[error("JWT parse error: {context}")]
     JwtParse {
         context: String,
@@ -88,4 +95,8 @@ pub enum StorageError {
     /// returned to the client.
     #[error("Forbidden: {context}")]
     Forbidden { context: String },
+
+    /// Deleting a folder that still has direct children (409).
+    #[error("Folder is not empty: {context}")]
+    FolderNotEmpty { context: String },
 }

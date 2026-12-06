@@ -14,20 +14,17 @@ use crate::config::config;
 use crate::error::StorageError;
 use crate::repository::SsmRepositoryTrait;
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct SignedUrl {
+    pub url: String,
+    pub expires_at: i64,
+}
+
 #[derive(Clone)]
 pub struct CloudFrontSigner {
     private_key: RsaPrivateKey,
     key_pair_id: String,
     domain: String,
-}
-
-pub struct SignedAccess {
-    pub resource_pattern: String,
-    pub expires_at: i64,
-    pub query_params: String,
-    pub policy: String,
-    pub signature: String,
-    pub key_pair_id: String,
 }
 
 impl CloudFrontSigner {
@@ -92,40 +89,44 @@ impl CloudFrontSigner {
         }
     }
 
-    /// Sign the acting Identity's directory: `https://{domain}/{owner_id}/*`.
-    pub fn sign_owner_directory(&self, owner_id: &str) -> Result<SignedAccess, StorageError> {
-        let expiration = Utc::now() + Duration::hours(1);
-        let expiration_epoch = expiration.timestamp();
-
-        let resource_pattern = format!(
-            "https://{}{}/*",
+    /// Sign one object: `https://{domain}/{owner_id}/{item_id}[_thumb]`.
+    pub fn sign_resource(
+        &self,
+        owner_id: &str,
+        item_id: &str,
+        thumbnail: bool,
+        ttl_secs: i64,
+    ) -> Result<SignedUrl, StorageError> {
+        let suffix = if thumbnail {
+            crate::service::models::THUMBNAIL_SUFFIX
+        } else {
+            ""
+        };
+        let resource = format!(
+            "https://{}{}/{}{suffix}",
             self.domain,
-            Self::ensure_leading_slash(owner_id)
+            Self::ensure_leading_slash(owner_id),
+            item_id
         );
+        let expires_at = (Utc::now() + Duration::seconds(ttl_secs)).timestamp();
 
-        let custom_policy = format!(
-            r#"{{"Statement":[{{"Resource":"{}","Condition":{{"DateLessThan":{{"AWS:EpochTime":{}}}}}}}]}}"#,
-            resource_pattern, expiration_epoch
+        let policy = format!(
+            r#"{{"Statement":[{{"Resource":"{resource}","Condition":{{"DateLessThan":{{"AWS:EpochTime":{expires_at}}}}}}}]}}"#,
         );
 
         let signing_key = SigningKey::<Sha1>::new(self.private_key.clone());
-        let signature = signing_key.sign(custom_policy.as_bytes());
-
-        let cloudfront_safe_signature = Self::cloudfront_safe_base64(&signature.to_bytes());
-        let cloudfront_safe_policy = Self::cloudfront_safe_base64(custom_policy.as_bytes());
+        let signature = signing_key.sign(policy.as_bytes());
 
         let query_params = format!(
             "Policy={}&Signature={}&Key-Pair-Id={}",
-            cloudfront_safe_policy, cloudfront_safe_signature, self.key_pair_id
+            Self::cloudfront_safe_base64(policy.as_bytes()),
+            Self::cloudfront_safe_base64(&signature.to_bytes()),
+            self.key_pair_id
         );
 
-        Ok(SignedAccess {
-            resource_pattern,
-            expires_at: expiration_epoch,
-            query_params,
-            policy: cloudfront_safe_policy,
-            signature: cloudfront_safe_signature,
-            key_pair_id: self.key_pair_id.clone(),
+        Ok(SignedUrl {
+            url: format!("{resource}?{query_params}"),
+            expires_at,
         })
     }
 
@@ -133,7 +134,7 @@ impl CloudFrontSigner {
         if owner_id.starts_with('/') {
             owner_id.to_string()
         } else {
-            format!("/{}", owner_id)
+            format!("/{owner_id}")
         }
     }
 
@@ -178,113 +179,87 @@ sXbddBS4f4fzTagTGqoyPQSfPKGmJQRPOdXMsLjSjxRNN+Qg1IvdPiQLtniGZJ9Q
 r8su2oorFXPtUXJUxWtqNGVTVYxznN7rCe+SK5gdJKW7aSNjSEFT
 -----END RSA PRIVATE KEY-----";
 
+    const IDENTITY: &str = "550e8400-e29b-41d4-a716-446655440000";
+    const ITEM: &str = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
+
+    fn signer() -> CloudFrontSigner {
+        CloudFrontSigner::new(
+            VALID_TEST_KEY,
+            "K1234567890ABC".to_string(),
+            "example.com".to_string(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_sign_resource_scopes_url_to_one_object() {
+        let signed = signer().sign_resource(IDENTITY, ITEM, false, 3600).unwrap();
+
+        assert!(
+            signed
+                .url
+                .starts_with(&format!("https://example.com/{IDENTITY}/{ITEM}?")),
+            "{}",
+            signed.url
+        );
+        assert!(!signed.url.contains("/*"), "no wildcard scope");
+        assert!(signed.url.contains("Policy="));
+        assert!(signed.url.contains("Signature="));
+        assert!(signed.url.contains("Key-Pair-Id=K1234567890ABC"));
+    }
+
+    #[test]
+    fn test_sign_resource_thumbnail_uses_derived_key() {
+        let signed = signer().sign_resource(IDENTITY, ITEM, true, 900).unwrap();
+
+        assert!(
+            signed
+                .url
+                .starts_with(&format!("https://example.com/{IDENTITY}/{ITEM}_thumb?")),
+            "{}",
+            signed.url
+        );
+    }
+
+    #[test]
+    fn test_sign_resource_applies_ttl() {
+        let signed = signer().sign_resource(IDENTITY, ITEM, false, 900).unwrap();
+        let delta = signed.expires_at - Utc::now().timestamp();
+        assert!((895..=900).contains(&delta), "ttl delta {delta}");
+    }
+
+    #[test]
+    fn test_sign_resource_accepts_leading_slash_owner() {
+        let signed = signer()
+            .sign_resource(&format!("/{IDENTITY}"), ITEM, false, 60)
+            .unwrap();
+        assert!(
+            signed
+                .url
+                .starts_with(&format!("https://example.com/{IDENTITY}/{ITEM}?")),
+            "{}",
+            signed.url
+        );
+    }
+
+    #[test]
+    fn test_sign_resource_produces_different_signatures_per_object() {
+        let signer = signer();
+        let a = signer.sign_resource(IDENTITY, "item-a", false, 60).unwrap();
+        let b = signer.sign_resource(IDENTITY, "item-b", false, 60).unwrap();
+        assert_ne!(a.url, b.url);
+    }
+
     #[test]
     fn test_cloudfront_safe_base64() {
-        let input = b"test+data/with=special";
-        let result = CloudFrontSigner::cloudfront_safe_base64(input);
+        let result = CloudFrontSigner::cloudfront_safe_base64(b"test+data/with=special");
         assert!(!result.contains('+'));
         assert!(!result.contains('='));
         assert!(!result.contains('/'));
     }
 
     #[test]
-    fn test_ensure_leading_slash() {
-        assert_eq!(
-            CloudFrontSigner::ensure_leading_slash(IDENTITY),
-            format!("/{IDENTITY}")
-        );
-        assert_eq!(
-            CloudFrontSigner::ensure_leading_slash(&format!("/{IDENTITY}")),
-            format!("/{IDENTITY}")
-        );
-    }
-
-    #[test]
-    fn test_new_valid_key() {
-        let result = CloudFrontSigner::new(
-            VALID_TEST_KEY,
-            "K1234567890ABC".to_string(),
-            "example.com".to_string(),
-        );
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_new_invalid_key() {
-        let result = CloudFrontSigner::new(
-            "invalid-key",
-            "K1234567890ABC".to_string(),
-            "example.com".to_string(),
-        );
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_new_empty_key() {
-        let result =
-            CloudFrontSigner::new("", "K1234567890ABC".to_string(), "example.com".to_string());
-        assert!(result.is_err());
-    }
-
-    const IDENTITY: &str = "550e8400-e29b-41d4-a716-446655440000";
-
-    #[test]
-    fn test_sign_owner_directory() {
-        let signer = CloudFrontSigner::new(
-            VALID_TEST_KEY,
-            "K1234567890ABC".to_string(),
-            "example.com".to_string(),
-        )
-        .unwrap();
-
-        let result = signer.sign_owner_directory(IDENTITY);
-        assert!(result.is_ok());
-
-        let signed = result.unwrap();
-        assert_eq!(
-            signed.resource_pattern,
-            format!("https://example.com/{IDENTITY}/*")
-        );
-        assert!(signed.expires_at > 0);
-        assert!(!signed.signature.is_empty());
-        assert!(!signed.policy.is_empty());
-        assert_eq!(signed.key_pair_id, "K1234567890ABC");
-        assert!(signed.query_params.contains("Policy="));
-        assert!(signed.query_params.contains("Signature="));
-        assert!(signed.query_params.contains("Key-Pair-Id="));
-    }
-
-    #[test]
-    fn test_sign_owner_directory_with_leading_slash() {
-        let signer = CloudFrontSigner::new(
-            VALID_TEST_KEY,
-            "K1234567890ABC".to_string(),
-            "example.com".to_string(),
-        )
-        .unwrap();
-
-        let result = signer.sign_owner_directory(&format!("/{IDENTITY}"));
-        assert!(result.is_ok());
-
-        let signed = result.unwrap();
-        assert_eq!(
-            signed.resource_pattern,
-            format!("https://example.com/{IDENTITY}/*")
-        );
-    }
-
-    #[test]
-    fn test_sign_owner_directory_ttl_is_one_hour() {
-        let signer = CloudFrontSigner::new(
-            VALID_TEST_KEY,
-            "K1234567890ABC".to_string(),
-            "example.com".to_string(),
-        )
-        .unwrap();
-
-        let signed = signer.sign_owner_directory(IDENTITY).unwrap();
-
-        assert_eq!(signed.expires_at - Utc::now().timestamp(), 3600);
-        assert!(!signed.policy.is_empty());
+    fn test_new_invalid_key_is_an_error() {
+        assert!(CloudFrontSigner::new("invalid-key", "K1".into(), "example.com".into()).is_err());
     }
 }

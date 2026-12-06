@@ -43,6 +43,11 @@ module "http_worker" {
   }
 }
 
+module "thumbnail_queue" {
+  source      = "../modules/thumbnail_queue"
+  name_prefix = "from-the-hart-storage-dev"
+}
+
 module "sqs_worker" {
   source = "../modules/lambda_and_logs"
 
@@ -54,17 +59,23 @@ module "sqs_worker" {
   log_retention_days = 1
 
   environment_variables = {
-    APP_ENVIRONMENT    = "dev"
-    RUST_LOG           = "INFO"
-    APP_TIMEZONE       = "Africa/Johannesburg"
-    APP_DYNAMODB_TABLE = module.dynamodb.table_name
-    APP_S3_BUCKET      = module.from_the_hart_storage.s3_bucket_name
+    APP_ENVIRONMENT         = "dev"
+    RUST_LOG                = "INFO"
+    APP_TIMEZONE            = "Africa/Johannesburg"
+    APP_DYNAMODB_TABLE      = module.dynamodb.table_name
+    APP_S3_BUCKET           = module.from_the_hart_storage.s3_bucket_name
+    APP_THUMBNAIL_QUEUE_URL = module.thumbnail_queue.queue_url
   }
 
   event_source_arn             = module.from_the_hart_storage_notifications.queue_arn
   event_source_batch_size      = 10
   event_source_batching_window = 30
   event_source_max_concurrency = 2
+
+  secondary_event_source_arn             = module.thumbnail_queue.queue_arn
+  secondary_event_source_batch_size      = 5
+  secondary_event_source_batching_window = 5
+  secondary_event_source_max_concurrency = 2
 }
 
 
@@ -80,4 +91,3 @@ module "dynamodb" {
     Terraform   = "true"
   }
 }
-

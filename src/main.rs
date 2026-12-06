@@ -2,12 +2,10 @@ use from_the_hart_storage::{
     config,
     handler::http::routes,
     logging,
-    repository::{dynamodb::DynamoDbRepository, ssm::SsmRepository},
+    repository::{dynamodb::DynamoDbRepository, s3::S3Repository, ssm::SsmRepository},
     service::access::CloudFrontSigner,
+    state::AppState,
 };
-
-#[cfg(feature = "sqs")]
-use from_the_hart_storage::{repository::s3::S3Repository, service::metadata::MetadataService};
 
 use std::sync::Arc;
 use tokio::{net::TcpListener, signal, signal::unix};
@@ -23,20 +21,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ssm_repo = SsmRepository::new().await;
     let cloudfront_signer = CloudFrontSigner::from_ssm_config(&ssm_repo).await;
 
-    #[cfg(feature = "sqs")]
     let s3_repo = Arc::new(S3Repository::new().await);
-    #[cfg(feature = "sqs")]
-    let metadata_service = Arc::new(MetadataService::new());
+    let bucket = config::config()
+        .s3
+        .as_ref()
+        .map(|s3| s3.bucket.clone())
+        .expect("APP_S3_BUCKET is required");
 
     let cf_domain = config::config()
         .cloudfront
         .as_ref()
         .map(|c| c.domain.clone());
 
-    let state = from_the_hart_storage::state::AppState::new(ddb_repo)
+    let state = AppState::new(ddb_repo)
+        .with_storage(s3_repo, bucket)
         .with_http(cloudfront_signer, cf_domain);
-    #[cfg(feature = "sqs")]
-    let state = state.with_sqs(Some(s3_repo), Some(metadata_service));
 
     let app = routes::configure_routes(state).layer(TraceLayer::new_for_http());
 
@@ -83,7 +82,7 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {
             warn!("Received SIGINT (Ctrl+C), initiating graceful shutdown");
-        },
+        }
         _ = terminate => {
             warn!("Received SIGTERM, initiating graceful shutdown");
         },

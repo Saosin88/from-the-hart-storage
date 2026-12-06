@@ -38,6 +38,7 @@ pub fn health_docs(op: TransformOperation) -> TransformOperation {
                     code: "SERVICE_NOT_INITIALIZED".to_string(),
                     message: "Service is not properly initialized".to_string(),
                     details: Some("Service start time not initialized".to_string()),
+                    request_id: "example-request-id".to_string(),
                 },
             })
     })
