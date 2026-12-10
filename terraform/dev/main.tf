@@ -113,23 +113,15 @@ module "dynamodb" {
   }
 }
 
-# The sweeper has no data of its own; the message type is all it needs. The
-# transformer keeps the raw EventBridge envelope away from the worker's parser.
-resource "aws_cloudwatch_event_rule" "trash_sweep" {
-  name                = "from-the-hart-storage-dev-trash-sweep"
-  description         = "Hourly trigger for the expired-trash sweeper"
-  schedule_expression = "rate(1 hour)"
-}
+module "trash_sweep" {
+  source      = "../modules/trash_sweep"
+  name_prefix = "from-the-hart-storage-dev"
+  queue_arn   = module.maintenance_queue.queue_arn
 
-resource "aws_cloudwatch_event_target" "trash_sweep" {
-  rule      = aws_cloudwatch_event_rule.trash_sweep.name
-  target_id = "trash-sweep-sqs"
-  arn       = module.maintenance_queue.queue_arn
-
-  input_transformer {
-    input_paths = {}
-    input_template = jsonencode({
-      type = "purge_expired_trash"
-    })
+  tags = {
+    Domain      = "tech"
+    Project     = "from-the-hart-storage"
+    Environment = "dev"
+    Terraform   = "true"
   }
 }

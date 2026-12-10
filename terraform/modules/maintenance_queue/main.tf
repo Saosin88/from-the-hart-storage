@@ -17,26 +17,8 @@ resource "aws_sqs_queue" "dlq" {
   tags                       = var.tags
 }
 
-# The hourly cron is the only producer; nothing else may enqueue a sweep.
-data "aws_iam_policy_document" "allow_eventbridge_send" {
-  statement {
-    sid    = "AllowEventBridgeSend"
-    effect = "Allow"
-
-    principals {
-      type        = "Service"
-      identifiers = ["events.amazonaws.com"]
-    }
-
-    actions   = ["sqs:SendMessage"]
-    resources = [aws_sqs_queue.maintenance.arn]
-  }
-}
-
-resource "aws_sqs_queue_policy" "maintenance" {
-  queue_url = aws_sqs_queue.maintenance.id
-  policy    = data.aws_iam_policy_document.allow_eventbridge_send.json
-}
+# The hourly cron is the only producer; the scheduler role (trash_sweep module)
+# carries the `sqs:SendMessage` grant, so no queue policy is needed here.
 
 resource "aws_cloudwatch_metric_alarm" "dlq_depth" {
   alarm_name          = "${var.name_prefix}-maintenance-dlq-not-empty"
