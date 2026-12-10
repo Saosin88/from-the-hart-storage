@@ -96,7 +96,7 @@ module "sqs_worker" {
   tertiary_event_source_arn             = module.maintenance_queue.queue_arn
   tertiary_event_source_batch_size      = 1
   tertiary_event_source_batching_window = 0
-  tertiary_event_source_max_concurrency = 1
+  tertiary_event_source_max_concurrency = 2
 }
 
 

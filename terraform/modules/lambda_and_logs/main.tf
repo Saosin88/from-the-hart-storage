@@ -61,8 +61,9 @@ resource "aws_lambda_event_source_mapping" "secondary" {
   }
 }
 
-# One sweep per cron tick: batch 1 and concurrency 1 keep two sweeps from
-# interleaving over the same trash page.
+# One sweep per cron tick: batch 1 keeps a single message per invocation; the
+# sweeper is idempotent, so two concurrent invocations are safe. (AWS requires
+# scaling_config.maximum_concurrency >= 2, so the floor applies.)
 resource "aws_lambda_event_source_mapping" "tertiary" {
   count = var.tertiary_event_source_enabled ? 1 : 0
 
