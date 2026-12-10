@@ -1,16 +1,18 @@
 use async_trait::async_trait;
-use std::io::Cursor;
+use std::time::Duration;
+
+use crate::service::models::ThumbnailState;
 
 /// Thumbnail source ceiling: larger images are skipped rather than resized
 /// inside a Lambda invocation (US8 edge case).
 pub const MAX_THUMBNAIL_SOURCE_BYTES: i64 = 50 * 1024 * 1024;
 /// Longest edge of the generated thumbnail.
 pub const THUMBNAIL_MAX_EDGE: u32 = 512;
-/// JPEG encoder quality for thumbnails.
-const THUMBNAIL_JPEG_QUALITY: u8 = 80;
+/// Lossy WebP quality for opaque thumbnails (lossy is 25–34% smaller than JPEG).
+const THUMBNAIL_WEBP_QUALITY: f32 = 80.0;
 /// Wall-clock ceiling for one thumbnail job; slower sources are skipped rather
 /// than risking the Lambda timeout (US8 edge case).
-const THUMBNAIL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thumbnail {
@@ -21,7 +23,7 @@ pub struct Thumbnail {
 #[async_trait]
 pub trait ThumbnailServiceTrait: Send + Sync {
     /// Render a thumbnail from source bytes. `None` when the bytes are not a
-    /// decodable image — the caller leaves `thumbnail_ready` false.
+    /// decodable image, so the caller can record a terminal `NONE`.
     async fn generate(&self, source: Vec<u8>) -> Option<Thumbnail>;
 }
 
@@ -40,29 +42,35 @@ impl Default for ThumbnailService {
     }
 }
 
-/// Resize to fit `THUMBNAIL_MAX_EDGE` and re-encode as JPEG. Blocking work —
-/// callers run it inside `spawn_blocking`.
+/// Downscale to `THUMBNAIL_MAX_EDGE`, then encode lossy (opaque) or lossless
+/// (alpha). Blocking — callers wrap it in `spawn_blocking`.
 #[must_use]
 pub fn render_thumbnail(source: &[u8]) -> Option<Thumbnail> {
     let image = image::load_from_memory(source).ok()?;
-    let thumbnail = if image.width() > THUMBNAIL_MAX_EDGE || image.height() > THUMBNAIL_MAX_EDGE {
+    let resized = if image.width() > THUMBNAIL_MAX_EDGE || image.height() > THUMBNAIL_MAX_EDGE {
         image.thumbnail(THUMBNAIL_MAX_EDGE, THUMBNAIL_MAX_EDGE)
     } else {
         image
     };
 
-    let mut bytes = Vec::new();
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
-        Cursor::new(&mut bytes),
-        THUMBNAIL_JPEG_QUALITY,
-    );
-    if encoder.encode_image(&thumbnail).is_err() {
-        return None;
-    }
+    // libwebp imports only RGB/RGBA buffers. Most decoders already hand us one,
+    // so only the luma variants pay for a colour-space conversion.
+    let thumbnail = match resized {
+        img @ (image::DynamicImage::ImageRgb8(_) | image::DynamicImage::ImageRgba8(_)) => img,
+        img if img.color().has_alpha() => image::DynamicImage::ImageRgba8(img.to_rgba8()),
+        img => image::DynamicImage::ImageRgb8(img.to_rgb8()),
+    };
+
+    let encoder = webp::Encoder::from_image(&thumbnail).ok()?;
+    let bytes = if thumbnail.color().has_alpha() {
+        encoder.encode_lossless()
+    } else {
+        encoder.encode(THUMBNAIL_WEBP_QUALITY)
+    };
 
     Some(Thumbnail {
-        bytes,
-        content_type: "image/jpeg".to_string(),
+        bytes: bytes.to_vec(),
+        content_type: "image/webp".to_string(),
     })
 }
 
@@ -80,13 +88,24 @@ impl ThumbnailServiceTrait for ThumbnailService {
 /// Outcome of a thumbnail job, so the worker can log/skip precisely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThumbnailOutcome {
+    /// Derivative stored and `thumbnail_state` set `READY`.
     Generated,
-    /// Not an image, too large, or already generated.
+    /// Not an image, already settled, or a deterministic skip (state `NONE`).
     Skipped,
 }
 
-/// Generate and store the thumbnail for one item, then flag `thumbnail_ready`.
-/// Never fails on undecodable input: `thumbnail_ready` simply stays false.
+/// Record the terminal `NONE` state so clients stop waiting for a derivative,
+/// then report the skip. The caller logs the reason (NFR-9).
+async fn skip_permanently(
+    ddb: &(impl crate::repository::DynamoDbRepositoryTrait + ?Sized),
+    item: &crate::service::models::Item,
+) -> Result<ThumbnailOutcome, crate::error::StorageError> {
+    ddb.set_thumbnail_state(item, ThumbnailState::None).await?;
+    Ok(ThumbnailOutcome::Skipped)
+}
+
+/// Generate and store one item's thumbnail. Every deterministic skip writes the
+/// terminal `NONE` state, so clients stop waiting for a derivative.
 pub async fn run_thumbnail_job(
     ddb: &(impl crate::repository::DynamoDbRepositoryTrait + ?Sized),
     s3: &(impl crate::repository::S3RepositoryTrait + ?Sized),
@@ -94,34 +113,69 @@ pub async fn run_thumbnail_job(
     bucket: &str,
     item_id: &str,
 ) -> Result<ThumbnailOutcome, crate::error::StorageError> {
-    use crate::service::models::MediaType;
+    use crate::service::models::{MediaMetadata, MediaType};
 
     let Some(item) = ddb.get_item(item_id).await? else {
         tracing::warn!(item = %item_id, "Thumbnail job for a vanished item");
         return Ok(ThumbnailOutcome::Skipped);
     };
 
-    if item.media_type != MediaType::Image || item.thumbnail_ready {
+    if item.media_type != MediaType::Image || item.thumbnail_state != ThumbnailState::Pending {
         return Ok(ThumbnailOutcome::Skipped);
     }
+
     if item.size_bytes > MAX_THUMBNAIL_SOURCE_BYTES {
         tracing::info!(
             item = %item_id,
             size_bytes = item.size_bytes,
-            "Skipping thumbnail: source exceeds the size ceiling"
+            reason = "source exceeds the size ceiling",
+            "Skipping thumbnail"
         );
-        return Ok(ThumbnailOutcome::Skipped);
+        return skip_permanently(ddb, &item).await;
+    }
+
+    // Dimension gate: a source that already fits needs no derivative, and the
+    // dimensions come from metadata, so no S3 read is required.
+    let fits = matches!(
+        &item.media_metadata,
+        Some(MediaMetadata::Image(image))
+            if image.width <= THUMBNAIL_MAX_EDGE && image.height <= THUMBNAIL_MAX_EDGE
+    );
+    if fits {
+        tracing::info!(
+            item = %item_id,
+            reason = "source fits within the thumbnail edge",
+            "Skipping thumbnail"
+        );
+        return skip_permanently(ddb, &item).await;
     }
 
     let source = s3.get_object_bytes(bucket, &item.s3_key()).await?;
+    let source_len = source.len();
     let Some(thumbnail) = tokio::time::timeout(THUMBNAIL_TIMEOUT, thumbnails.generate(source))
         .await
         .ok()
         .flatten()
     else {
-        tracing::warn!(item = %item_id, "Thumbnail rendering failed or timed out");
-        return Ok(ThumbnailOutcome::Skipped);
+        tracing::warn!(
+            item = %item_id,
+            reason = "rendering failed or timed out",
+            "Skipping thumbnail"
+        );
+        return skip_permanently(ddb, &item).await;
     };
+
+    // Byte gate: a derivative that does not shrink the source is pure waste.
+    if thumbnail.bytes.len() >= source_len {
+        tracing::info!(
+            item = %item_id,
+            derivative_bytes = thumbnail.bytes.len(),
+            source_bytes = source_len,
+            reason = "derivative is not smaller than the source",
+            "Skipping thumbnail"
+        );
+        return skip_permanently(ddb, &item).await;
+    }
 
     s3.put_object(
         bucket,
@@ -131,7 +185,8 @@ pub async fn run_thumbnail_job(
     )
     .await?;
 
-    ddb.set_thumbnail_ready(&item).await?;
+    ddb.set_thumbnail_state(&item, ThumbnailState::Ready)
+        .await?;
 
     Ok(ThumbnailOutcome::Generated)
 }
@@ -167,6 +222,7 @@ impl ThumbnailJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     fn png_bytes(width: u32, height: u32) -> Vec<u8> {
         let image = image::RgbImage::from_fn(width, height, |x, y| {
@@ -196,16 +252,87 @@ mod tests {
         assert_eq!(item.thumbnail_key(), "owner/i1_thumb");
     }
 
+    fn rgba_png_bytes(width: u32, height: u32, alpha: u8) -> Vec<u8> {
+        let image = image::RgbaImage::from_fn(width, height, |x, y| {
+            image::Rgba([
+                u8::try_from(x % 256).unwrap_or_default(),
+                u8::try_from(y % 256).unwrap_or_default(),
+                64,
+                alpha,
+            ])
+        });
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    /// FourCC of the first payload chunk: `VP8 ` (lossy) or `VP8L` (lossless).
+    fn webp_chunk(bytes: &[u8]) -> String {
+        String::from_utf8(bytes[12..16].to_vec()).unwrap()
+    }
+
     #[test]
-    fn test_render_thumbnail_downscales_and_encodes_jpeg() {
+    fn test_render_thumbnail_downscales_and_encodes_lossy_webp() {
         let thumbnail = render_thumbnail(&png_bytes(1200, 800)).expect("thumbnail");
 
-        assert_eq!(thumbnail.content_type, "image/jpeg");
-        assert_eq!(&thumbnail.bytes[..2], &[0xFF, 0xD8], "JPEG SOI marker");
+        assert_eq!(thumbnail.content_type, "image/webp");
+        assert_eq!(&thumbnail.bytes[..4], b"RIFF", "RIFF container");
+        assert_eq!(&thumbnail.bytes[8..12], b"WEBP", "WebP payload");
+        assert_eq!(
+            webp_chunk(&thumbnail.bytes),
+            "VP8 ",
+            "opaque sources are lossy"
+        );
 
         let dimensions = imagesize::blob_size(&thumbnail.bytes).unwrap();
         assert!(dimensions.width <= THUMBNAIL_MAX_EDGE as usize);
         assert!(dimensions.height <= THUMBNAIL_MAX_EDGE as usize);
+    }
+
+    #[test]
+    fn test_render_thumbnail_keeps_alpha_via_lossless_webp() {
+        let thumbnail = render_thumbnail(&rgba_png_bytes(64, 64, 0)).expect("thumbnail");
+
+        assert_eq!(thumbnail.content_type, "image/webp");
+        assert_eq!(
+            webp_chunk(&thumbnail.bytes),
+            "VP8L",
+            "alpha-bearing sources are lossless"
+        );
+
+        let decoded = image::load_from_memory(&thumbnail.bytes).expect("decode webp");
+        assert!(decoded.color().has_alpha(), "alpha channel survives");
+        assert_eq!(
+            decoded.to_rgba8().get_pixel(10, 10)[3],
+            0,
+            "transparent pixel stays transparent"
+        );
+    }
+
+    fn luma_png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let image = image::GrayImage::from_fn(width, height, |x, y| {
+            image::Luma([u8::try_from((x + y) % 256).unwrap_or_default()])
+        });
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageLuma8(image)
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn test_render_thumbnail_converts_grayscale_sources() {
+        // libwebp imports only RGB/RGBA, so luma sources take the conversion branch.
+        let thumbnail = render_thumbnail(&luma_png_bytes(1200, 800)).expect("thumbnail");
+
+        assert_eq!(thumbnail.content_type, "image/webp");
+        let dimensions = imagesize::blob_size(&thumbnail.bytes).unwrap();
+        assert!(dimensions.width <= THUMBNAIL_MAX_EDGE as usize);
+
+        let decoded = image::load_from_memory(&thumbnail.bytes).expect("decode webp");
+        assert!(!decoded.color().has_alpha(), "no alpha was invented");
     }
 
     #[test]
@@ -247,7 +374,7 @@ mod tests {
     // ---- run_thumbnail_job ----
 
     use crate::repository::mock::{MockDynamoDbRepository, MockS3Repository};
-    use crate::service::models::{Item, MediaType};
+    use crate::service::models::{Item, MediaType, ThumbnailState};
 
     const OWNER: &str = "550e8400-e29b-41d4-a716-446655440000";
 
@@ -261,6 +388,7 @@ mod tests {
             1024,
         );
         item.media_type = MediaType::Image;
+        item.thumbnail_state = ThumbnailState::Pending;
         item
     }
 
@@ -271,6 +399,23 @@ mod tests {
         async fn generate(&self, _source: Vec<u8>) -> Option<Thumbnail> {
             self.0.clone()
         }
+    }
+
+    #[tokio::test]
+    async fn test_service_generate_renders_off_the_async_runtime() {
+        let service = <ThumbnailService as Default>::default();
+
+        let thumbnail = service
+            .generate(png_bytes(900, 600))
+            .await
+            .expect("thumbnail");
+        assert_eq!(thumbnail.content_type, "image/webp");
+        assert_eq!(&thumbnail.bytes[8..12], b"WEBP");
+
+        assert!(
+            service.generate(b"not an image".to_vec()).await.is_none(),
+            "undecodable bytes are not an error, just no thumbnail"
+        );
     }
 
     #[tokio::test]
@@ -294,15 +439,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_job_skips_non_images_and_unsized_sources() {
+    async fn test_job_skips_non_images_and_already_settled_items_without_writing() {
         let mut audio = image_item();
         audio.media_type = MediaType::Audio;
-        let mut huge = image_item();
-        huge.size_bytes = MAX_THUMBNAIL_SOURCE_BYTES + 1;
         let mut already = image_item();
-        already.thumbnail_ready = true;
+        already.thumbnail_state = ThumbnailState::Ready;
+        let mut done = image_item();
+        done.thumbnail_state = ThumbnailState::None;
 
-        for item in [audio, huge, already] {
+        for item in [audio, already, done] {
             let ddb = MockDynamoDbRepository::new().with_get_item_response(Ok(Some(item)));
             ddb.set_strict_mode(true);
             let s3 = MockS3Repository::new();
@@ -316,9 +461,31 @@ mod tests {
         }
     }
 
+    fn image_item_with_dimensions(width: u32, height: u32) -> Item {
+        let mut item = image_item();
+        item.media_metadata = Some(crate::service::models::MediaMetadata::Image(
+            crate::service::models::ImageMetadata {
+                width,
+                height,
+                exif: None,
+                gps: None,
+            },
+        ));
+        item
+    }
+
+    fn fixed_thumbnail(size: usize) -> FixedThumbnails {
+        FixedThumbnails(Some(Thumbnail {
+            bytes: vec![0u8; size],
+            content_type: "image/webp".to_string(),
+        }))
+    }
+
     #[tokio::test]
-    async fn test_job_leaves_flag_false_when_rendering_fails() {
-        let ddb = MockDynamoDbRepository::new().with_get_item_response(Ok(Some(image_item())));
+    async fn test_job_marks_none_when_rendering_fails() {
+        let ddb = MockDynamoDbRepository::new()
+            .with_get_item_response(Ok(Some(image_item())))
+            .with_set_thumbnail_state_response(Ok(image_item()));
         let s3 = MockS3Repository::new().with_get_object_bytes_response(Ok(vec![0, 1]));
 
         let outcome = run_thumbnail_job(&ddb, &s3, &FixedThumbnails(None), "bucket", "i1")
@@ -327,7 +494,106 @@ mod tests {
 
         assert_eq!(outcome, ThumbnailOutcome::Skipped);
         assert!(s3.put_object_calls().is_empty());
-        assert!(ddb.put_item_calls().is_empty());
+        assert_eq!(
+            ddb.set_thumbnail_state_calls(),
+            vec![("i1".to_string(), ThumbnailState::None)],
+            "a terminal NONE stops clients waiting for a derivative"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_job_skips_small_sources_without_reading_s3() {
+        for (width, height) in [(512, 512), (10, 400), (0, 0), (512, 1)] {
+            let item = image_item_with_dimensions(width, height);
+            let ddb = MockDynamoDbRepository::new()
+                .with_get_item_response(Ok(Some(item.clone())))
+                .with_set_thumbnail_state_response(Ok(item));
+            let s3 = MockS3Repository::new();
+            s3.set_strict_mode(true);
+
+            let outcome = run_thumbnail_job(&ddb, &s3, &fixed_thumbnail(10), "bucket", "i1")
+                .await
+                .unwrap();
+
+            assert_eq!(outcome, ThumbnailOutcome::Skipped, "{width}x{height}");
+            assert!(
+                s3.get_object_bytes_calls().is_empty(),
+                "{width}x{height}: dimension gate must not read the source"
+            );
+            assert_eq!(
+                ddb.set_thumbnail_state_calls(),
+                vec![("i1".to_string(), ThumbnailState::None)],
+                "{width}x{height}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_job_generates_when_either_edge_exceeds_the_max() {
+        for (width, height) in [(513, 512), (512, 513), (1024, 512)] {
+            let item = image_item_with_dimensions(width, height);
+            let ddb = MockDynamoDbRepository::new()
+                .with_get_item_response(Ok(Some(item.clone())))
+                .with_set_thumbnail_state_response(Ok(item));
+            let s3 = MockS3Repository::new().with_get_object_bytes_response(Ok(vec![0u8; 100]));
+
+            let outcome = run_thumbnail_job(&ddb, &s3, &fixed_thumbnail(10), "bucket", "i1")
+                .await
+                .unwrap();
+
+            assert_eq!(outcome, ThumbnailOutcome::Generated, "{width}x{height}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_job_discards_a_derivative_that_is_not_smaller() {
+        for derivative_size in [100, 101] {
+            let ddb = MockDynamoDbRepository::new()
+                .with_get_item_response(Ok(Some(image_item_with_dimensions(2000, 2000))))
+                .with_set_thumbnail_state_response(Ok(image_item()));
+            let s3 = MockS3Repository::new().with_get_object_bytes_response(Ok(vec![7u8; 100]));
+
+            let outcome =
+                run_thumbnail_job(&ddb, &s3, &fixed_thumbnail(derivative_size), "bucket", "i1")
+                    .await
+                    .unwrap();
+
+            assert_eq!(
+                outcome,
+                ThumbnailOutcome::Skipped,
+                "derivative of {derivative_size} bytes vs 100-byte source"
+            );
+            assert!(
+                s3.put_object_calls().is_empty(),
+                "a bigger derivative must not be stored"
+            );
+            assert_eq!(
+                ddb.set_thumbnail_state_calls(),
+                vec![("i1".to_string(), ThumbnailState::None)]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_job_marks_none_for_oversized_sources() {
+        let mut item = image_item_with_dimensions(2000, 2000);
+        item.size_bytes = MAX_THUMBNAIL_SOURCE_BYTES + 1;
+        let ddb = MockDynamoDbRepository::new()
+            .with_get_item_response(Ok(Some(item.clone())))
+            .with_set_thumbnail_state_response(Ok(item));
+        let s3 = MockS3Repository::new();
+        s3.set_strict_mode(true);
+
+        let outcome = run_thumbnail_job(&ddb, &s3, &fixed_thumbnail(10), "bucket", "i1")
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, ThumbnailOutcome::Skipped);
+        assert!(s3.get_object_bytes_calls().is_empty());
+        assert_eq!(
+            ddb.set_thumbnail_state_calls(),
+            vec![("i1".to_string(), ThumbnailState::None)]
+        );
     }
 
     #[tokio::test]

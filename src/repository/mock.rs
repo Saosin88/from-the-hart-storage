@@ -12,7 +12,7 @@ use crate::error::StorageError;
 use crate::repository::{DynamoDbRepositoryTrait, S3RepositoryTrait, SsmRepositoryTrait};
 #[cfg(feature = "sqs")]
 use crate::service::metadata::MetadataServiceTrait;
-use crate::service::models::{Grant, Intent, Item};
+use crate::service::models::{Grant, Intent, Item, ThumbnailState};
 use async_trait::async_trait;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 use std::collections::VecDeque;
@@ -59,12 +59,15 @@ pub struct MockDynamoDbRepository {
     get_item_calls: Arc<Mutex<Vec<String>>>,
     update_item_calls: Arc<Mutex<Vec<(Item, Option<String>, Option<String>)>>>,
     delete_item_calls: Arc<Mutex<Vec<String>>>,
+    delete_item_if_trashed_calls: Arc<Mutex<Vec<String>>>,
+    set_thumbnail_state_calls: Arc<Mutex<Vec<(String, ThumbnailState)>>>,
     delete_items_calls: Arc<Mutex<Vec<Vec<String>>>>,
-    set_trash_calls: Arc<Mutex<Vec<(Item, Option<i64>)>>>,
+    set_trash_calls: Arc<Mutex<Vec<(Item, bool)>>>,
     query_children_calls: Arc<Mutex<Vec<(String, i32, Option<String>)>>>,
     query_media_calls: Arc<Mutex<Vec<(String, i32, Option<String>)>>>,
     query_trash_calls: Arc<Mutex<Vec<(String, i32, Option<String>)>>>,
     count_children_calls: Arc<Mutex<Vec<String>>>,
+    scan_expired_trash_calls: Arc<Mutex<Vec<(i64, i32, Option<String>)>>>,
     query_grants_received_calls: Arc<Mutex<Vec<String>>>,
     query_grants_issued_calls: Arc<Mutex<Vec<String>>>,
     put_intents_calls: Arc<Mutex<Vec<Vec<Intent>>>>,
@@ -75,13 +78,15 @@ pub struct MockDynamoDbRepository {
     get_item_responses: Queue<Option<Item>>,
     update_item_responses: Queue<Item>,
     delete_item_responses: Queue<()>,
+    delete_item_if_trashed_responses: Queue<bool>,
     delete_items_responses: Queue<()>,
     set_trash_responses: Queue<Item>,
-    set_thumbnail_ready_responses: Queue<Item>,
+    set_thumbnail_state_responses: Queue<Item>,
     query_children_responses: Queue<(Vec<Item>, Option<String>)>,
     query_media_responses: Queue<(Vec<Item>, Option<String>)>,
     query_trash_responses: Queue<(Vec<Item>, Option<String>)>,
     count_children_responses: Queue<i32>,
+    scan_expired_trash_responses: Queue<(Vec<Item>, Option<String>)>,
     query_grants_received_responses: Queue<Vec<Grant>>,
     query_grants_issued_responses: Queue<Vec<Grant>>,
     put_intents_responses: Queue<()>,
@@ -124,6 +129,15 @@ impl MockDynamoDbRepository {
     }
 
     #[must_use]
+    pub fn with_delete_item_if_trashed_response(
+        self,
+        response: Result<bool, StorageError>,
+    ) -> Self {
+        push_response(&self.delete_item_if_trashed_responses, response);
+        self
+    }
+
+    #[must_use]
     pub fn with_delete_items_response(self, response: Result<(), StorageError>) -> Self {
         push_response(&self.delete_items_responses, response);
         self
@@ -136,8 +150,8 @@ impl MockDynamoDbRepository {
     }
 
     #[must_use]
-    pub fn with_set_thumbnail_ready_response(self, response: Result<Item, StorageError>) -> Self {
-        push_response(&self.set_thumbnail_ready_responses, response);
+    pub fn with_set_thumbnail_state_response(self, response: Result<Item, StorageError>) -> Self {
+        push_response(&self.set_thumbnail_state_responses, response);
         self
     }
 
@@ -165,6 +179,15 @@ impl MockDynamoDbRepository {
         response: Result<(Vec<Item>, Option<String>), StorageError>,
     ) -> Self {
         push_response(&self.query_trash_responses, response);
+        self
+    }
+
+    #[must_use]
+    pub fn with_scan_expired_trash_response(
+        self,
+        response: Result<(Vec<Item>, Option<String>), StorageError>,
+    ) -> Self {
+        push_response(&self.scan_expired_trash_responses, response);
         self
     }
 
@@ -231,12 +254,22 @@ impl MockDynamoDbRepository {
     }
 
     #[must_use]
+    pub fn delete_item_if_trashed_calls(&self) -> Vec<String> {
+        self.delete_item_if_trashed_calls.lock().unwrap().clone()
+    }
+
+    #[must_use]
+    pub fn set_thumbnail_state_calls(&self) -> Vec<(String, ThumbnailState)> {
+        self.set_thumbnail_state_calls.lock().unwrap().clone()
+    }
+
+    #[must_use]
     pub fn delete_items_calls(&self) -> Vec<Vec<String>> {
         self.delete_items_calls.lock().unwrap().clone()
     }
 
     #[must_use]
-    pub fn set_trash_calls(&self) -> Vec<(Item, Option<i64>)> {
+    pub fn set_trash_calls(&self) -> Vec<(Item, bool)> {
         self.set_trash_calls.lock().unwrap().clone()
     }
 
@@ -258,6 +291,11 @@ impl MockDynamoDbRepository {
     #[must_use]
     pub fn count_children_calls(&self) -> Vec<String> {
         self.count_children_calls.lock().unwrap().clone()
+    }
+
+    #[must_use]
+    pub fn scan_expired_trash_calls(&self) -> Vec<(i64, i32, Option<String>)> {
+        self.scan_expired_trash_calls.lock().unwrap().clone()
     }
 
     #[must_use]
@@ -349,6 +387,19 @@ impl DynamoDbRepositoryTrait for MockDynamoDbRepository {
         )
     }
 
+    async fn delete_item_if_trashed(&self, item_id: &str) -> Result<bool, StorageError> {
+        self.delete_item_if_trashed_calls
+            .lock()
+            .unwrap()
+            .push(item_id.to_string());
+        pop_response(
+            &self.delete_item_if_trashed_responses,
+            &self.strict,
+            "delete_item_if_trashed",
+            || Ok(true),
+        )
+    }
+
     async fn delete_items(&self, item_ids: &[String]) -> Result<(), StorageError> {
         self.delete_items_calls
             .lock()
@@ -362,29 +413,36 @@ impl DynamoDbRepositoryTrait for MockDynamoDbRepository {
         )
     }
 
-    async fn set_trash(&self, item: &Item, ttl: Option<i64>) -> Result<Item, StorageError> {
+    async fn set_trash(&self, item: &Item, trash: bool) -> Result<Item, StorageError> {
         self.set_trash_calls
             .lock()
             .unwrap()
-            .push((item.clone(), ttl));
+            .push((item.clone(), trash));
         pop_response(&self.set_trash_responses, &self.strict, "set_trash", || {
             Ok(Item {
-                trash: ttl.is_some(),
-                ttl,
-                trashed_date: ttl.map(|_| crate::utils::time::now_as_unix_millis()),
+                trash,
+                trashed_date: trash.then(crate::utils::time::now_as_unix_millis),
                 ..item.clone()
             })
         })
     }
 
-    async fn set_thumbnail_ready(&self, item: &Item) -> Result<Item, StorageError> {
+    async fn set_thumbnail_state(
+        &self,
+        item: &Item,
+        state: ThumbnailState,
+    ) -> Result<Item, StorageError> {
+        self.set_thumbnail_state_calls
+            .lock()
+            .unwrap()
+            .push((item.item_id.clone(), state));
         pop_response(
-            &self.set_thumbnail_ready_responses,
+            &self.set_thumbnail_state_responses,
             &self.strict,
-            "set_thumbnail_ready",
+            "set_thumbnail_state",
             || {
                 Ok(Item {
-                    thumbnail_ready: true,
+                    thumbnail_state: state,
                     ..item.clone()
                 })
             },
@@ -442,6 +500,24 @@ impl DynamoDbRepositoryTrait for MockDynamoDbRepository {
             &self.strict,
             "query_trash",
             || Err(not_configured("query_trash")),
+        )
+    }
+
+    async fn scan_expired_trash(
+        &self,
+        cutoff_ms: i64,
+        limit: i32,
+        cursor: Option<String>,
+    ) -> Result<(Vec<Item>, Option<String>), StorageError> {
+        self.scan_expired_trash_calls
+            .lock()
+            .unwrap()
+            .push((cutoff_ms, limit, cursor));
+        pop_response(
+            &self.scan_expired_trash_responses,
+            &self.strict,
+            "scan_expired_trash",
+            || Err(not_configured("scan_expired_trash")),
         )
     }
 

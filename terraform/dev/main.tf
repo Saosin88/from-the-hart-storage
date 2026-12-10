@@ -48,6 +48,18 @@ module "thumbnail_queue" {
   name_prefix = "from-the-hart-storage-dev"
 }
 
+module "maintenance_queue" {
+  source      = "../modules/maintenance_queue"
+  name_prefix = "from-the-hart-storage-dev"
+
+  tags = {
+    Domain      = "tech"
+    Project     = "from-the-hart-storage"
+    Environment = "dev"
+    Terraform   = "true"
+  }
+}
+
 module "sqs_worker" {
   source = "../modules/lambda_and_logs"
 
@@ -65,6 +77,7 @@ module "sqs_worker" {
     APP_DYNAMODB_TABLE      = module.dynamodb.table_name
     APP_S3_BUCKET           = module.from_the_hart_storage.s3_bucket_name
     APP_THUMBNAIL_QUEUE_URL = module.thumbnail_queue.queue_url
+    SWEEPER_ENABLED         = "false" # flip after the first verified end-to-end sweep
   }
 
   event_source_enabled         = true
@@ -78,6 +91,12 @@ module "sqs_worker" {
   secondary_event_source_batch_size      = 5
   secondary_event_source_batching_window = 5
   secondary_event_source_max_concurrency = 2
+
+  tertiary_event_source_enabled         = true
+  tertiary_event_source_arn             = module.maintenance_queue.queue_arn
+  tertiary_event_source_batch_size      = 1
+  tertiary_event_source_batching_window = 0
+  tertiary_event_source_max_concurrency = 1
 }
 
 
@@ -91,5 +110,26 @@ module "dynamodb" {
     Project     = "from-the-hart-storage"
     Environment = "dev"
     Terraform   = "true"
+  }
+}
+
+# The sweeper has no data of its own; the message type is all it needs. The
+# transformer keeps the raw EventBridge envelope away from the worker's parser.
+resource "aws_cloudwatch_event_rule" "trash_sweep" {
+  name                = "from-the-hart-storage-dev-trash-sweep"
+  description         = "Hourly trigger for the expired-trash sweeper"
+  schedule_expression = "rate(1 hour)"
+}
+
+resource "aws_cloudwatch_event_target" "trash_sweep" {
+  rule      = aws_cloudwatch_event_rule.trash_sweep.name
+  target_id = "trash-sweep-sqs"
+  arn       = module.maintenance_queue.queue_arn
+
+  input_transformer {
+    input_paths = {}
+    input_template = jsonencode({
+      type = "purge_expired_trash"
+    })
   }
 }

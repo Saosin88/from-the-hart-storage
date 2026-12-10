@@ -39,6 +39,17 @@ jobs:
       - name: Test
         run: cargo test --all-targets
 
+      # libwebp-sys bundles C; this surfaces advisories like RUSTSEC-2023-0061.
+      # Non-blocking until the 23 pre-existing advisories (rustls/rsa/lopdf/…) clear.
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit dependencies
+        continue-on-error: true
+        run: cargo audit
+
   build:
     name: Build ${{ matrix.target.name }}
     needs: quality

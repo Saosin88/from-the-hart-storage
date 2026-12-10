@@ -175,7 +175,7 @@
                 "uploads"
               ]
             },
-            "description": "Validate the target folder, write an INTENT record, and return a presigned S3 `PUT` URL keyed `{owner_id}/{item_id}`. Single PUT covers files up to 5 GB (multipart is deferred).\n\nCapture `data.uploads[0].upload_url` into the `upload_url` variable, then PUT the bytes directly to S3 with the next request. The file becomes visible in browse/timeline once the S3 event is indexed (\u2264 5 s p95).",
+            "description": "Validate the target folder, write an INTENT record, and return a presigned S3 `PUT` URL keyed `{owner_id}/{item_id}`. Single PUT covers files up to 5 GB (multipart is deferred).\n\nCapture `data.uploads[0].upload_url` into the `upload_url` variable, then PUT the bytes directly to S3 with the next request. The file becomes visible in browse/timeline once the S3 event is indexed (\u2264 5 s p95).\n\n`content_type` is validated against an allowlist (image/video/audio/PDF) and normalised to `application/octet-stream` for anything else.",
             "body": {
               "mode": "raw",
               "raw": "{\n    \"files\": [\n        {\n            \"parent_id\": \"{{folder_id}}\",\n            \"name\": \"IMG_0001.jpg\",\n            \"content_type\": \"image/jpeg\",\n            \"size\": 161713\n        }\n    ]\n}"
@@ -521,7 +521,7 @@
                 }
               ]
             },
-            "description": "List the library root: subfolders first, then files, each with list-level metadata and already-signed `file_url` / `thumbnail_url`. One query, no follow-up calls."
+            "description": "List the library root: subfolders first, then files, each with list-level metadata and already-signed `file_url`, `download_url`, and (once `thumbnail_state` is `READY`) a signed `thumbnail_url`. One query, no follow-up calls."
           },
           "event": [
             {
@@ -650,7 +650,7 @@
                 "{{item_id}}"
               ]
             },
-            "description": "Full metadata for one item (no trailing slash): includes `media_metadata` (EXIF/GPS/dimensions, audio duration/tags, PDF page count/author) and a signed `file_url`. Browse omits `media_metadata` to keep pages lean; this endpoint is the detail panel."
+            "description": "Full metadata for one item (no trailing slash): includes `media_metadata` (EXIF/GPS/dimensions, audio duration/tags, PDF page count/author), `thumbnail_state`, and signed `file_url` + `download_url`. Browse omits `media_metadata` to keep pages lean; this endpoint is the detail panel."
           },
           "event": [
             {
@@ -736,7 +736,7 @@
                 }
               ]
             },
-            "description": "Flat chronological timeline of images and videos, newest first. Sorted by capture date (EXIF `DateTimeOriginal`) with `created_date` as fallback. One sparse-index query per page; each item carries signed `thumbnail_url` + `file_url`."
+            "description": "Flat chronological timeline of images and videos, newest first. Sorted by capture date (EXIF `DateTimeOriginal`) with `created_date` as fallback. One sparse-index query per page; each item carries signed `thumbnail_url`, `file_url`, and `download_url`."
           },
           "event": [
             {
@@ -886,10 +886,83 @@
                 "{{item_id}}"
               ]
             },
-            "description": "Move a file or folder into another folder (O(1), metadata-only). Moving a folder into itself or one of its descendants returns 400 (cycle prevention).",
+            "description": "Move an item into a folder (`parent_id`) or to the library root (`move_to_root: true`).\n\n`move_to_root` and `parent_id` are mutually exclusive \u2192 400. Only `parent_id` is stored, so the S3 key and all signed URLs are unaffected.",
             "body": {
               "mode": "raw",
-              "raw": "{\n    \"parent_id\": \"{{folder_id}}\"\n}"
+              "raw": "{\n  \"parent_id\": \"{{folder_id}}\"\n}"
+            }
+          },
+          "response": [
+            {
+              "name": "Cycle rejected",
+              "originalRequest": {
+                "method": "PATCH",
+                "header": [
+                  {
+                    "key": "Authorization",
+                    "value": "Bearer {{jwt_token}}",
+                    "type": "text",
+                    "description": "ID token from a Principal holding the 'storage' entitlement (sent to the API Gateway)."
+                  }
+                ],
+                "url": {
+                  "raw": "{{base_url}}/storage/{{owner_id}}/{{item_id}}",
+                  "host": [
+                    "{{base_url}}"
+                  ],
+                  "path": [
+                    "storage",
+                    "{{owner_id}}",
+                    "{{item_id}}"
+                  ]
+                }
+              },
+              "status": "Bad Request",
+              "code": 400,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n    \"error\": {\n        \"code\": \"INVALID_REQUEST\",\n        \"message\": \"Invalid move\",\n        \"details\": \"cannot move a folder into itself or a descendant\",\n        \"requestId\": \"req-127\"\n    }\n}"
+            }
+          ]
+        },
+        {
+          "name": "Move Item to Root",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt_token}}",
+                "type": "text",
+                "description": "ID token from a Principal holding the 'storage' entitlement (sent to the API Gateway)."
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/storage/{{owner_id}}/{{item_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "storage",
+                "{{owner_id}}",
+                "{{item_id}}"
+              ]
+            },
+            "description": "Move an item into a folder (`parent_id`) or to the library root (`move_to_root: true`).\n\n`move_to_root` and `parent_id` are mutually exclusive \u2192 400. Only `parent_id` is stored, so the S3 key and all signed URLs are unaffected.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"move_to_root\": true\n}"
             }
           },
           "response": [
@@ -955,7 +1028,7 @@
                 "trash"
               ]
             },
-            "description": "Soft delete: sets `trash` + a TTL and swaps the children/media index keys for the trash index, so the item vanishes from browse and timeline immediately."
+            "description": "Soft delete: sets `trash` + `trashed_date` and swaps the children/media index keys for the trash index, so the item vanishes from browse and timeline immediately. The hourly sweeper purges the bytes and row after 30 days."
           },
           "event": [
             {
@@ -995,7 +1068,7 @@
                 "restore"
               ]
             },
-            "description": "Reverse of trash: clears `trash`/`ttl` and restores the children/media index keys. Idempotent."
+            "description": "Reverse of trash: clears `trash`/`trashed_date` and restores the children/media index keys. Idempotent."
           },
           "event": [
             {
@@ -1055,6 +1128,34 @@
               }
             }
           ]
+        },
+        {
+          "name": "Purge Trash",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt_token}}",
+                "type": "text",
+                "description": "ID token from a Principal holding the 'storage' entitlement (sent to the API Gateway)."
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/storage/{{owner_id}}/trash/purge",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "storage",
+                "{{owner_id}}",
+                "trash",
+                "purge"
+              ]
+            },
+            "description": "Permanently delete every trashed item for the acting identity: S3 object + thumbnail, then the DynamoDB row.\n\nAlways 200 with `{data:{deleted, failed:[{item_id,error}], truncated}}` \u2014 per-item failures never fail the request. Idempotent; an item restored mid-purge survives and is skipped. `truncated: true` means more trashed items remain \u2014 call again until `false`."
+          },
+          "response": []
         },
         {
           "name": "Delete Item (hard)",
@@ -1210,7 +1311,7 @@
                 "bulk"
               ]
             },
-            "description": "Move up to 25 items into one target folder; per-item results, idempotent on retry.",
+            "description": "Move up to 25 items into one target folder (`parent_id`) or to the library root (`move_to_root: true`); per-item results, idempotent on retry.",
             "body": {
               "mode": "raw",
               "raw": "{\n    \"action\": \"move\",\n    \"parent_id\": \"{{folder_id}}\",\n    \"items\": [\"{{item_id}}\"]\n}"

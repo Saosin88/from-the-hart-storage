@@ -6,6 +6,16 @@ use crate::utils::string::validate_name;
 /// Maximum parent-chain walk before assuming a cycle in corrupt data.
 const MAX_DEPTH: usize = 64;
 
+/// Where a rename/move should leave an item. An enum, not `(parent_id, to_root)`,
+/// so "into a folder *and* the root" cannot be expressed (C-CUSTOM-TYPE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveTarget<'a> {
+    /// A real folder's `item_id`.
+    Folder(&'a str),
+    /// The owner's synthetic library root, `ROOT#{owner_id}`.
+    Root,
+}
+
 /// True when `ancestor_id` is `start` or one of its ancestors (walking upward
 /// from the already-loaded target parent, so the parent itself is not re-read).
 async fn is_self_or_ancestor(
@@ -32,13 +42,14 @@ async fn is_self_or_ancestor(
     Ok(true)
 }
 
-/// Rename and/or move a file or folder: one write, zero S3 operations (NFR-3).
+/// Rename and/or move: one write, zero S3 operations (NFR-3). `None` renames in
+/// place; `MoveTarget::Root` avoids the client building `ROOT#{owner_id}`.
 pub async fn rename(
     repo: &(impl DynamoDbRepositoryTrait + ?Sized),
     owner_id: &str,
     item_id: &str,
     name: Option<&str>,
-    parent_id: Option<&str>,
+    destination: Option<MoveTarget<'_>>,
 ) -> Result<Item, StorageError> {
     let item = repo
         .get_item(item_id)
@@ -52,10 +63,11 @@ pub async fn rename(
         validate_name(name)?;
     }
 
-    if let Some(parent_id) = parent_id {
-        if parent_id == item.parent_id {
-            // Same parent: nothing to validate beyond the name.
-        } else {
+    // Root is synthetic: there is no row to validate. A same-folder target needs
+    // no validation either, so both collapse to `None` (an in-place no-op).
+    let target_parent = match destination {
+        Some(MoveTarget::Root) => Some(Item::root_parent_id(owner_id)),
+        Some(MoveTarget::Folder(parent_id)) if parent_id != item.parent_id => {
             let parent = repo
                 .get_item(parent_id)
                 .await?
@@ -77,17 +89,23 @@ pub async fn rename(
                     source: None,
                 });
             }
+
+            Some(parent_id.to_string())
         }
-    }
+        Some(MoveTarget::Folder(_)) | None => None,
+    };
 
     // No-op rename/move: keep it read-only.
     if name.is_none_or(|n| n == item.name)
-        && parent_id.is_none_or(|parent| parent == item.parent_id)
+        && target_parent
+            .as_deref()
+            .is_none_or(|parent| parent == item.parent_id)
     {
         return Ok(item);
     }
 
-    repo.update_item(&item, name, parent_id).await
+    repo.update_item(&item, name, target_parent.as_deref())
+        .await
 }
 
 #[cfg(test)]
@@ -129,12 +147,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_move_to_root_targets_the_synthetic_root_key() {
+        let repo = MockDynamoDbRepository::new().with_get_item_response(Ok(Some(file())));
+
+        let moved = rename(&repo, OWNER, "i1", None, Some(MoveTarget::Root))
+            .await
+            .unwrap();
+
+        assert_eq!(moved.parent_id, format!("ROOT#{OWNER}"));
+        let writes = repo.update_item_calls();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].2.as_deref(), Some(&*format!("ROOT#{OWNER}")));
+    }
+
+    #[tokio::test]
+    async fn test_move_to_root_skips_parent_lookup() {
+        // Strict mode: the only reads/writes allowed are the item itself and the
+        // single update — no parent `get_item` for the synthetic root.
+        let repo = MockDynamoDbRepository::new()
+            .with_get_item_response(Ok(Some(file())))
+            .with_update_item_response(Ok(Item {
+                parent_id: format!("ROOT#{OWNER}"),
+                ..file()
+            }));
+        repo.set_strict_mode(true);
+
+        rename(&repo, OWNER, "i1", None, Some(MoveTarget::Root))
+            .await
+            .unwrap();
+
+        assert_eq!(repo.update_item_calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_move_to_root_from_the_root_is_a_no_op() {
+        let repo = MockDynamoDbRepository::new().with_get_item_response(Ok(Some(Item {
+            parent_id: format!("ROOT#{OWNER}"),
+            ..file()
+        })));
+
+        rename(&repo, OWNER, "i1", None, Some(MoveTarget::Root))
+            .await
+            .unwrap();
+
+        assert!(repo.update_item_calls().is_empty());
+    }
+
+    #[tokio::test]
     async fn test_move_file_into_another_folder() {
         let repo = MockDynamoDbRepository::new()
             .with_get_item_response(Ok(Some(file())))
             .with_get_item_response(Ok(Some(folder("f9", &Item::root_parent_id(OWNER), "2024"))));
 
-        let moved = rename(&repo, OWNER, "i1", None, Some("f9")).await.unwrap();
+        let moved = rename(&repo, OWNER, "i1", None, Some(MoveTarget::Folder("f9")))
+            .await
+            .unwrap();
 
         assert_eq!(moved.parent_id, "f9");
         assert_eq!(repo.update_item_calls().len(), 1);
@@ -155,7 +222,9 @@ mod tests {
                 "archive",
             ))));
 
-        rename(&repo, OWNER, "f1", None, Some("f9")).await.unwrap();
+        rename(&repo, OWNER, "f1", None, Some(MoveTarget::Folder("f9")))
+            .await
+            .unwrap();
 
         assert_eq!(repo.update_item_calls().len(), 1);
     }
@@ -174,7 +243,7 @@ mod tests {
                 "media",
             ))));
 
-        let error = rename(&repo, OWNER, "f1", None, Some("f1"))
+        let error = rename(&repo, OWNER, "f1", None, Some(MoveTarget::Folder("f1")))
             .await
             .unwrap_err();
 
@@ -194,7 +263,7 @@ mod tests {
             .with_get_item_response(Ok(Some(folder("f3", "f2", "deep"))))
             .with_get_item_response(Ok(Some(folder("f2", "f1", "mid"))));
 
-        let error = rename(&repo, OWNER, "f1", None, Some("f3"))
+        let error = rename(&repo, OWNER, "f1", None, Some(MoveTarget::Folder("f3")))
             .await
             .unwrap_err();
 
@@ -217,12 +286,59 @@ mod tests {
                 .with_get_item_response(Ok(Some(file())))
                 .with_get_item_response(Ok(parent));
 
-            let error = rename(&repo, OWNER, "i1", None, Some("f9"))
+            let error = rename(&repo, OWNER, "i1", None, Some(MoveTarget::Folder("f9")))
                 .await
                 .unwrap_err();
             assert!(matches!(error, StorageError::NotFound { .. }));
             assert!(repo.update_item_calls().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn test_move_is_allowed_when_the_ancestor_chain_is_broken() {
+        // f3's parent f2 is missing: the cycle check cannot walk further and must
+        // not reject a legitimate move.
+        let repo = MockDynamoDbRepository::new()
+            .with_get_item_response(Ok(Some(folder(
+                "f1",
+                &Item::root_parent_id(OWNER),
+                "media",
+            ))))
+            .with_get_item_response(Ok(Some(folder("f3", "f2", "deep"))))
+            .with_get_item_response(Ok(None));
+
+        rename(&repo, OWNER, "f1", None, Some(MoveTarget::Folder("f3")))
+            .await
+            .unwrap();
+
+        assert_eq!(repo.update_item_calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_unbounded_ancestor_chain_is_treated_as_a_cycle() {
+        // Corrupt data: a chain that never reaches the root must be refused rather
+        // than walked forever.
+        let mut repo = MockDynamoDbRepository::new()
+            .with_get_item_response(Ok(Some(folder(
+                "f1",
+                &Item::root_parent_id(OWNER),
+                "media",
+            ))))
+            .with_get_item_response(Ok(Some(folder("t0", "t1", "target"))));
+        for depth in 1..=MAX_DEPTH {
+            repo = repo.with_get_item_response(Ok(Some(folder(
+                &format!("t{depth}"),
+                &format!("t{}", depth + 1),
+                "loop",
+            ))));
+        }
+
+        let error = rename(&repo, OWNER, "f1", None, Some(MoveTarget::Folder("t0")))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, StorageError::InvalidRequest { .. }));
+        assert!(repo.update_item_calls().is_empty());
     }
 
     #[tokio::test]
@@ -235,7 +351,7 @@ mod tests {
             ))))
             .with_get_item_response(Ok(Some(file())));
 
-        let error = rename(&repo, OWNER, "f1", None, Some("i1"))
+        let error = rename(&repo, OWNER, "f1", None, Some(MoveTarget::Folder("i1")))
             .await
             .unwrap_err();
         assert!(matches!(error, StorageError::InvalidRequest { .. }));
@@ -254,6 +370,20 @@ mod tests {
             );
             assert!(repo.update_item_calls().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn test_move_to_the_current_folder_is_a_no_op() {
+        // Strict mode: only the item read is allowed — no parent lookup, no write.
+        let repo = MockDynamoDbRepository::new().with_get_item_response(Ok(Some(file())));
+        repo.set_strict_mode(true);
+
+        let unchanged = rename(&repo, OWNER, "i1", None, Some(MoveTarget::Folder("f1")))
+            .await
+            .unwrap();
+
+        assert_eq!(unchanged.parent_id, "f1");
+        assert!(repo.update_item_calls().is_empty());
     }
 
     #[tokio::test]

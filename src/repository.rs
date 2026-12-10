@@ -1,5 +1,5 @@
 use crate::error::StorageError;
-use crate::service::models::{Grant, Intent, Item};
+use crate::service::models::{Grant, Intent, Item, ThumbnailState};
 use async_trait::async_trait;
 use aws_sdk_s3::operation::head_object::HeadObjectOutput;
 
@@ -33,14 +33,23 @@ pub trait DynamoDbRepositoryTrait: Send + Sync {
 
     async fn delete_item(&self, item_id: &str) -> Result<(), StorageError>;
 
+    /// Delete the row only when it is still trashed. `false` when the item was
+    /// restored (or already purged), so the caller leaves its bytes alone.
+    async fn delete_item_if_trashed(&self, item_id: &str) -> Result<bool, StorageError>;
+
     /// Batched delete (BatchWriteItem, 25 per request).
     async fn delete_items(&self, item_ids: &[String]) -> Result<(), StorageError>;
 
     /// Trash or restore: swaps the children/media keys for the trash key.
-    async fn set_trash(&self, item: &Item, ttl: Option<i64>) -> Result<Item, StorageError>;
+    /// Trashing never writes `ttl` — the sweeper owns trashed-ITEM expiry.
+    async fn set_trash(&self, item: &Item, trash: bool) -> Result<Item, StorageError>;
 
-    /// Flag a generated thumbnail (one UpdateItem, no GSI keys change).
-    async fn set_thumbnail_ready(&self, item: &Item) -> Result<Item, StorageError>;
+    /// Move the thumbnail lifecycle (one UpdateItem, no GSI keys change).
+    async fn set_thumbnail_state(
+        &self,
+        item: &Item,
+        state: ThumbnailState,
+    ) -> Result<Item, StorageError>;
 
     async fn query_children(
         &self,
@@ -59,6 +68,15 @@ pub trait DynamoDbRepositoryTrait: Send + Sync {
     async fn query_trash(
         &self,
         owner_id: &str,
+        limit: i32,
+        cursor: Option<String>,
+    ) -> Result<(Vec<Item>, Option<String>), StorageError>;
+
+    /// Owner-agnostic scan of `trash-index` for items trashed before
+    /// `cutoff_ms`. Sparse-index scan (design §6, ADR-H2), oldest first.
+    async fn scan_expired_trash(
+        &self,
+        cutoff_ms: i64,
         limit: i32,
         cursor: Option<String>,
     ) -> Result<(Vec<Item>, Option<String>), StorageError>;

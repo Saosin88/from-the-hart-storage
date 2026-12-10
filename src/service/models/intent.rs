@@ -11,12 +11,13 @@ pub struct Intent {
     pub parent_id: String,
     pub name: String,
     pub content_type: String,
-    /// Crash-safety expiry (Unix ms) — the intent is deleted once the item is written.
+    /// Crash-safety expiry (Unix **seconds**, as DynamoDB TTL requires) — the
+    /// intent is deleted once the item is written.
     pub ttl: i64,
 }
 
 /// Intents survive 24 h: enough to cover a stuck upload plus the indexing gap.
-pub const INTENT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+pub const INTENT_TTL_SECS: i64 = 24 * 60 * 60;
 
 impl Intent {
     #[must_use]
@@ -33,7 +34,7 @@ impl Intent {
             parent_id,
             name,
             content_type,
-            ttl: time::now_as_unix_millis() + INTENT_TTL_MS,
+            ttl: time::now_as_unix_secs() + INTENT_TTL_SECS,
         }
     }
 }
@@ -55,12 +56,18 @@ mod tests {
     }
 
     #[test]
-    fn test_new_intent_sets_24h_ttl() {
+    fn test_new_intent_sets_a_24h_ttl_in_epoch_seconds() {
         let intent = intent();
-        let now = time::now_as_unix_millis();
+        let now_secs = time::now_as_unix_secs();
 
-        assert!(intent.ttl > now);
-        assert!(intent.ttl <= now + INTENT_TTL_MS);
+        // DynamoDB TTL reads epoch seconds; millis would expire ~50,000 years out.
+        assert!(intent.ttl > now_secs, "{} <= {now_secs}", intent.ttl);
+        assert!(intent.ttl <= now_secs + INTENT_TTL_SECS);
+        assert!(
+            (intent.ttl - (now_secs + INTENT_TTL_SECS)).abs() <= 60,
+            "expected now_secs + 86400, got {}",
+            intent.ttl
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@ pub mod common;
 pub mod folder;
 pub mod health;
 pub mod item;
+pub mod purge;
 pub mod signed;
 pub mod upload;
 
@@ -14,6 +15,7 @@ pub use item::{
     BreadcrumbEntryData, BrowseData, ItemDetail, ItemResponse, ItemSummary, RenameRequest,
     SigningContext, TimelineData,
 };
+pub use purge::{PurgeData, PurgeFailureData};
 pub use signed::{
     SignUrlRequest, SignUrlRequests, SignedUrlData, SignedUrlsData, SignedUrlsResponse,
 };

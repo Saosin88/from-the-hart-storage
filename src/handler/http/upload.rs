@@ -9,7 +9,7 @@ use crate::{
         error::HttpError,
         support::{protected, require_bucket, require_s3},
     },
-    service::models::{Intent, Item},
+    service::models::{Intent, Item, normalize_content_type},
     state::AppState,
     utils::string::validate_name,
 };
@@ -48,14 +48,10 @@ async fn resolve_parent(
     Ok(parent.item_id)
 }
 
-fn validate_file(file: &UploadFileRequest) -> Result<(), HttpError> {
+/// Content type to bind into the presigned `PUT` and the INTENT: allowlisted
+/// types pass through normalised, everything else degrades to octet-stream.
+fn validated_content_type(file: &UploadFileRequest) -> Result<String, HttpError> {
     validate_name(&file.name)?;
-
-    if file.content_type.trim().is_empty() {
-        return Err(HttpError::bad_request(Some(
-            "content_type must not be empty".to_string(),
-        )));
-    }
 
     if file.size <= 0 {
         return Err(HttpError::bad_request(Some(
@@ -70,7 +66,7 @@ fn validate_file(file: &UploadFileRequest) -> Result<(), HttpError> {
         ))));
     }
 
-    Ok(())
+    Ok(normalize_content_type(&file.content_type))
 }
 
 /// `POST /storage/uploads` — validate, write INTENT records, return presigned PUTs.
@@ -92,7 +88,7 @@ pub async fn create_uploads(
         chrono::Utc::now().timestamp() + i64::try_from(PRESIGNED_PUT_TTL_SECS).unwrap_or(900);
 
     for file in &request.files {
-        validate_file(file)?;
+        let content_type = validated_content_type(file)?;
         let parent_id = resolve_parent(&state, &acting_identity, file.parent_id.as_deref()).await?;
         let item_id = Uuid::new_v4().to_string();
 
@@ -100,7 +96,7 @@ pub async fn create_uploads(
             .presign_put(
                 &bucket,
                 &format!("{acting_identity}/{item_id}"),
-                &file.content_type,
+                &content_type,
                 PRESIGNED_PUT_TTL_SECS,
             )
             .await?;
@@ -110,7 +106,7 @@ pub async fn create_uploads(
             acting_identity.clone(),
             parent_id,
             file.name.clone(),
-            file.content_type.clone(),
+            content_type,
         ));
         uploads.push(UploadIntentData {
             item_id,
@@ -146,7 +142,10 @@ pub fn create_uploads_docs(op: TransformOperation) -> TransformOperation {
             or CloudFront. S3 then emits `ObjectCreated`, the SQS worker reads the \
             INTENT and indexes the item (visible in browse/timeline within seconds).\n\n\
             Limits: 50 files per request, 5 GB per file (single PUT; multipart is a \
-            follow-up milestone). INTENT records expire after 24 h if never consumed.",
+            follow-up milestone). INTENT records expire after 24 h if never consumed.\n\n\
+            `content_type` is validated against an allowlist (image/video/audio/PDF) \
+            and normalised to `application/octet-stream` for anything else, so \
+            arbitrary MIME types never reach S3.",
         )
         .summary("Create upload intents")
         .tag("Storage")
@@ -156,7 +155,7 @@ pub fn create_uploads_docs(op: TransformOperation) -> TransformOperation {
 mod tests {
     use super::*;
     use crate::repository::mock::{MockDynamoDbRepository, MockS3Repository};
-    use crate::service::models::Item;
+    use crate::service::models::{Intent, Item};
     use std::sync::Arc;
 
     const OWNER: &str = "550e8400-e29b-41d4-a716-446655440000";
@@ -182,6 +181,113 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn intent_for_content_type(repo: MockDynamoDbRepository, content_type: &str) -> Intent {
+        let s3 = MockS3Repository::new();
+        let mut request = request(None, 1024);
+        request.files[0].content_type = content_type.to_string();
+
+        create_uploads(
+            State(state(repo.clone(), s3)),
+            StorageUser(OWNER.to_string()),
+            Json(request),
+        )
+        .await
+        .unwrap();
+
+        repo.put_intents_calls()[0][0].clone()
+    }
+
+    #[tokio::test]
+    async fn test_upload_rejects_non_positive_and_oversized_files() {
+        for size in [0, -1, MAX_SINGLE_PUT_BYTES + 1] {
+            let repo = MockDynamoDbRepository::new();
+            repo.set_strict_mode(true);
+
+            let error = create_uploads(
+                State(state(repo, MockS3Repository::new())),
+                StorageUser(OWNER.to_string()),
+                Json(request(None, size)),
+            )
+            .await
+            .unwrap_err();
+
+            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{size}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_upload_requires_the_parent_to_be_a_folder() {
+        let repo = MockDynamoDbRepository::new().with_get_item_response(Ok(Some(
+            crate::service::models::Item::new_file(
+                "f1".into(),
+                format!("ROOT#{OWNER}"),
+                "not-a-folder.jpg".into(),
+                OWNER.into(),
+                "image/jpeg".into(),
+                10,
+            ),
+        )));
+        repo.set_strict_mode(true);
+
+        let error = create_uploads(
+            State(state(repo, MockS3Repository::new())),
+            StorageUser(OWNER.to_string()),
+            Json(request(Some("f1"), 1024)),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_upload_blocks_content_types_outside_the_allowlist() {
+        for hostile in ["text/html", "image/svg+xml", "image/pngx"] {
+            let intent = intent_for_content_type(MockDynamoDbRepository::new(), hostile).await;
+
+            assert_eq!(
+                intent.content_type,
+                crate::service::models::FALLBACK_CONTENT_TYPE,
+                "{hostile} must never reach S3 typed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_upload_keeps_allowed_content_types_and_normalises_them() {
+        for (input, expected) in [
+            ("image/png", "image/png"),
+            ("image/PNG; charset=utf-8", "image/png"),
+            ("application/pdf", "application/pdf"),
+        ] {
+            let intent = intent_for_content_type(MockDynamoDbRepository::new(), input).await;
+
+            assert_eq!(intent.content_type, expected, "{input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_presigned_put_is_bound_to_the_normalised_content_type() {
+        let repo = MockDynamoDbRepository::new();
+        let s3 = MockS3Repository::new();
+        let mut request = request(None, 1024);
+        request.files[0].content_type = "TEXT/HTML".to_string();
+
+        create_uploads(
+            State(state(repo, s3.clone())),
+            StorageUser(OWNER.to_string()),
+            Json(request),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            s3.presign_put_calls()[0].2,
+            crate::service::models::FALLBACK_CONTENT_TYPE,
+            "the signed PUT condition must match the stored intent"
+        );
     }
 
     #[tokio::test]

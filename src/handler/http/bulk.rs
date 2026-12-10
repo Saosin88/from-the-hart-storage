@@ -5,7 +5,10 @@ use crate::{
         error::HttpError,
         support::{protected, require_bucket, require_s3},
     },
-    service::file::bulk::{BulkAction, bulk},
+    service::file::{
+        bulk::{BulkAction, bulk},
+        rename::MoveTarget,
+    },
     state::AppState,
 };
 use aide::transform::TransformOperation;
@@ -26,8 +29,20 @@ pub async fn bulk_items(
         HttpError::bad_request(Some("action must be 'delete' or 'move'".to_string()))
     })?;
 
+    if body.to_root() && body.parent_id.is_some() {
+        return Err(HttpError::bad_request(Some(
+            "move_to_root and parent_id are mutually exclusive".to_string(),
+        )));
+    }
+
     let bucket = require_bucket(&state)?;
     let s3 = require_s3(&state)?;
+
+    let target = match (body.to_root(), body.parent_id.as_deref()) {
+        (true, _) => Some(MoveTarget::Root),
+        (false, Some(parent_id)) => Some(MoveTarget::Folder(parent_id)),
+        (false, None) => None,
+    };
 
     let results = bulk(
         state.dynamo_db_repository.as_ref(),
@@ -36,7 +51,7 @@ pub async fn bulk_items(
         &acting_identity,
         action,
         &body.items,
-        body.parent_id.as_deref(),
+        target,
     )
     .await?;
 
@@ -60,7 +75,9 @@ pub fn bulk_items_docs(op: TransformOperation) -> TransformOperation {
             "Apply one action (`delete` or `move`) to up to 25 items.\n\n\
             Every item is reported individually as `{item_id, status, error?}`, so a \
             partial failure is visible and retrying the same request is safe — \
-            already-applied items are no-ops. Folders are only deleted when empty.",
+            already-applied items are no-ops. Folders are only deleted when empty.\n\n\
+            `move` accepts either `parent_id` (a folder) or `move_to_root: true` \
+            (the library root); they are mutually exclusive.",
         )
         .summary("Bulk delete or move")
         .tag("Storage")
@@ -101,6 +118,7 @@ mod tests {
                 action: "delete".to_string(),
                 items: vec!["a".to_string()],
                 parent_id: None,
+                move_to_root: None,
             }),
         )
         .await
@@ -114,7 +132,7 @@ mod tests {
         assert_eq!(json["data"]["results"][0]["item_id"], "a");
         assert_eq!(json["data"]["results"][0]["status"], "ok");
         assert!(json["data"]["results"][0].get("error").is_none());
-        assert_eq!(repo.delete_items_calls().len(), 1);
+        assert_eq!(repo.delete_items_calls(), vec![vec!["a".to_string()]]);
     }
 
     #[tokio::test]
@@ -129,6 +147,7 @@ mod tests {
                 action: "copy".to_string(),
                 items: vec!["a".to_string()],
                 parent_id: None,
+                move_to_root: None,
             }),
         )
         .await
@@ -149,6 +168,7 @@ mod tests {
                 action: "delete".to_string(),
                 items: vec![],
                 parent_id: None,
+                move_to_root: None,
             }),
         )
         .await

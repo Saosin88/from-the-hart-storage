@@ -86,7 +86,7 @@ The sparse GSI `media-index`, keyed `OWNER#{owner_id}#MEDIA` → `{sort_date:013
 
 ### Trash Index
 
-The sparse GSI `trash-index`, keyed `TRASH#{owner_id}` → `{deleted_at}#{item_id}`. Only soft-deleted items carry the key; trashing swaps the children/media keys for the trash key so items vanish from browse and timeline instantly.
+The sparse GSI `trash-index`, keyed `TRASH#{owner_id}` → `{trashed_date:013}#{item_id}`. Only soft-deleted items carry the key; trashing swaps the children/media keys for the trash key so items vanish from browse and timeline instantly, and the sweeper scans this index for expired rows.
 
 ### Breadcrumb
 
@@ -115,9 +115,32 @@ Categorization of an ITEM by content format: `Image`, `Video`, `Audio`, `Documen
 
 Content-derived metadata extracted at index time, varying by **MediaType**: image dimensions/EXIF/GPS, audio duration/tags, document page count/author. Video metadata is a follow-up milestone (needs `ffmpeg`). Stored on the base ITEM only — never projected into a GSI, so list payloads stay lean and only the detail endpoint returns it.
 
+### ThumbnailState
+
+Persisted tri-state on an **ITEM**: `PENDING` (job queued), `READY` (the `_thumb` derivative exists), `NONE` (terminal — not an image, or generation was skipped/failed for good). Replaces the retired `thumbnail_ready` boolean, which could not distinguish "not yet" from "never".
+
+- _Avoid:_ "thumbnail_ready" (retired boolean)
+- _Relationships:_ `thumbnail_url` is emitted only when the state is `READY`.
+
+### Derivative (thumbnail)
+
+The WebP object at `{owner_id}/{item_id}_thumb`. Lossy for opaque sources, lossless when the source carries alpha. Skipped entirely when the source fits inside 512 px on both edges or when the encoded result would not be smaller than the source.
+
+### Purge
+
+The single idempotent delete primitive (`purge_item_unchecked` / `purge_trashed_item`): delete the S3 object, then its derivative when `READY`, then the DynamoDB row. Hard delete, bulk delete, the **Sweeper**, and `POST /trash/purge` all go through it, so thumbnails can never be orphaned by one path.
+
+### Sweeper
+
+An hourly EventBridge cron → maintenance SQS queue → the existing SQS worker, which scans `trash-index` for `GSI4SK < now - 30 days` and purges each item. Deterministic (not DynamoDB-TTL eventual). DynamoDB TTL is enabled on `ttl` for **INTENT**s only; trashed **ITEM**s carry no `ttl` — `trashed_date` is their sole expiry signal. The row delete is conditional on `trash = true`, so a concurrently restored item survives.
+
+### download_url
+
+The signed `file_url` with `response-content-disposition` appended (`attachment; filename*=UTF-8''<pct-encoded sanitized name>`). Derived from the same signature — zero extra RSA signatures. Clients use it verbatim; folders omit it.
+
 ### Visibility SLOs
 
-Two SLOs bound the pipeline: upload-to-visible ≤ 5 s p95 (INTENT → bytes → SQS → ITEM), thumbnail-ready ≤ 30 s p95 for images ≤ 10 MB.
+Two SLOs bound the pipeline: upload-to-visible ≤ 5 s p95 (INTENT → bytes → SQS → ITEM), and every image reaches a terminal **ThumbnailState** (`READY` or `NONE`) within 30 s p95 for sources ≤ 10 MB. Trashed **ITEM** bytes are gone within one sweep interval of the 30-day window.
 
 ---
 
@@ -147,6 +170,7 @@ These appear only in `specs/archive/` and must not be reintroduced:
 |---------|-------------|
 | **ViewLink** | **GRANT** (sharing) + the owner's own **ITEM** (browse) |
 | **ResourceId** enum / `is_folder` | **kind** (`FILE` \| `FOLDER`) |
+| `thumbnail_ready: bool` | **ThumbnailState** (`PENDING` \| `READY` \| `NONE`) |
 | `FOLDER#{path}` prefix | **item_id** + **parent_id** |
 | Path-derived file id (`SHA256(bucket/key)`) | **item_id** (UUIDv4) |
 | `viewer_id` as a key component | **owner_id** + **GRANT**.recipient_id |

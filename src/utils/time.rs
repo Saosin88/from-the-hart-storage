@@ -19,6 +19,12 @@ pub fn now_as_unix_millis() -> i64 {
         .as_millis() as i64
 }
 
+/// Epoch seconds — the unit DynamoDB TTL expects.
+#[must_use]
+pub fn now_as_unix_secs() -> i64 {
+    now_as_unix_millis() / 1000
+}
+
 #[must_use]
 pub fn parse_media_datetime_with_offset(
     date_str: &str,

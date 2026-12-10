@@ -36,11 +36,13 @@ async fn main() -> Result<(), Error> {
         .map(|s3| s3.bucket.clone())
         .expect("APP_S3_BUCKET is required");
     let thumbnail_queue_url = config::config().thumbnail_queue_url.clone();
+    let sweeper_enabled = config::config().sweeper_enabled;
 
     let state = AppState::new(ddb_repo)
         .with_storage(s3_repo, bucket)
         .with_queue(queue_repo, thumbnail_queue_url)
-        .with_sqs(metadata_service, thumbnail_service);
+        .with_sqs(metadata_service, thumbnail_service)
+        .with_sweeper(sweeper_enabled);
 
     run(service_fn(move |event: LambdaEvent<SqsEvent>| {
         let state = state.clone();

@@ -1,10 +1,14 @@
 use crate::{
     handler::http::{
-        dto::{DataResponse, ItemDetail, ItemResponse, ItemSummary, SigningContext, TimelineData},
+        dto::{
+            DataResponse, ItemDetail, ItemResponse, ItemSummary, PurgeData, PurgeFailureData,
+            SigningContext, TimelineData,
+        },
         entitlement::StorageUser,
         error::HttpError,
         support::{
-            ItemPathParams, OwnerParams, PageParams, protected, require_signer, verify_owner,
+            ItemPathParams, OwnerParams, PageParams, protected, require_bucket, require_s3,
+            require_signer, verify_owner,
         },
     },
     service::file::trash,
@@ -58,6 +62,41 @@ fn respond_with_item(
         .into_response())
 }
 
+/// `POST /storage/{owner_id}/trash/purge` — empty the acting identity's trash.
+pub async fn purge_trash(
+    State(state): State<AppState>,
+    StorageUser(acting_identity): StorageUser,
+    Path(OwnerParams { owner_id }): Path<OwnerParams>,
+) -> Result<Response, HttpError> {
+    verify_owner(&owner_id, &acting_identity)?;
+
+    let s3 = require_s3(&state)?;
+    let bucket = require_bucket(&state)?;
+
+    let result = trash::purge_all(
+        state.dynamo_db_repository.as_ref(),
+        s3.as_ref(),
+        &bucket,
+        &owner_id,
+    )
+    .await?;
+
+    let data = PurgeData {
+        deleted: result.deleted,
+        failed: result
+            .failed
+            .into_iter()
+            .map(|failure| PurgeFailureData {
+                item_id: failure.item_id,
+                error: failure.error.to_string(),
+            })
+            .collect(),
+        truncated: result.truncated,
+    };
+
+    Ok((StatusCode::OK, Json(DataResponse { data })).into_response())
+}
+
 /// `GET /storage/{owner_id}/trash` — trashed items, newest first.
 pub async fn list_trash(
     State(state): State<AppState>,
@@ -92,10 +131,12 @@ pub async fn list_trash(
 pub fn trash_item_docs(op: TransformOperation) -> TransformOperation {
     protected(op)
         .description(
-            "Move an item to the trash: sets the trash flag and a TTL, and swaps \
-            the browse/timeline index keys for the trash index so it disappears \
-            from listings immediately.\n\n\
-            Restore it with `/restore` before the TTL purges the bytes. Idempotent.",
+            "Move an item to the trash: sets the trash flag and `trashed_date`, and \
+            swaps the browse/timeline index keys for the trash index so it \
+            disappears from listings immediately.\n\n\
+            A folder must be empty — otherwise 409 `FOLDER_NOT_EMPTY`. Restore with \
+            `/restore` within 30 days; after that the hourly sweeper deletes the \
+            bytes and the row. Idempotent.",
         )
         .summary("Trash an item")
         .tag("Storage")
@@ -103,8 +144,26 @@ pub fn trash_item_docs(op: TransformOperation) -> TransformOperation {
 
 pub fn restore_item_docs(op: TransformOperation) -> TransformOperation {
     protected(op)
-        .description("Restore a trashed item, clearing its TTL. Idempotent for live items.")
+        .description(
+            "Restore a trashed item, clearing its `trashed_date` and rejoining the \
+            browse/timeline indexes. Idempotent for live items.",
+        )
         .summary("Restore an item from trash")
+        .tag("Storage")
+}
+
+pub fn purge_trash_docs(op: TransformOperation) -> TransformOperation {
+    protected(op)
+        .description(
+            "Permanently delete every trashed item for the acting identity: the S3 \
+            object and its thumbnail, then the DynamoDB row.\n\n\
+            Always returns 200 with `{deleted, failed:[{item_id,error}], truncated}` — one \
+            item's failure never fails the request. Idempotent: an item restored \
+            mid-purge survives and is skipped. `truncated: true` means more trashed \
+            items remain — call again until it is `false`. A huge trash is processed \
+            a bounded number of pages per call.",
+        )
+        .summary("Purge the trash")
         .tag("Storage")
 }
 
@@ -173,7 +232,7 @@ mod tests {
     async fn test_restore_clears_trashed_state() {
         let repo = MockDynamoDbRepository::new().with_get_item_response(Ok(Some(Item {
             trash: true,
-            ttl: Some(123),
+            trashed_date: Some(123),
             ..file()
         })));
 
@@ -188,7 +247,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(repo.set_trash_calls()[0].1, None);
+        assert!(!repo.set_trash_calls()[0].1, "restore clears the flag");
     }
 
     #[tokio::test]

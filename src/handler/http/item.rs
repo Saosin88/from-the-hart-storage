@@ -7,7 +7,10 @@ use crate::{
             ItemPathParams, protected, require_bucket, require_s3, require_signer, verify_owner,
         },
     },
-    service::file::{delete, rename},
+    service::file::{
+        delete,
+        rename::{self, MoveTarget},
+    },
     state::AppState,
 };
 use aide::transform::TransformOperation;
@@ -27,12 +30,24 @@ pub async fn update(
 ) -> Result<Response, HttpError> {
     verify_owner(&owner_id, &acting_identity)?;
 
+    if body.to_root() && body.parent_id.is_some() {
+        return Err(HttpError::bad_request(Some(
+            "move_to_root and parent_id are mutually exclusive".to_string(),
+        )));
+    }
+
+    let destination = match (body.to_root(), body.parent_id.as_deref()) {
+        (true, _) => Some(MoveTarget::Root),
+        (false, Some(parent_id)) => Some(MoveTarget::Folder(parent_id)),
+        (false, None) => None,
+    };
+
     let item = rename::rename(
         state.dynamo_db_repository.as_ref(),
         &owner_id,
         &item_id,
         body.name.as_deref(),
-        body.parent_id.as_deref(),
+        destination,
     )
     .await?;
 
@@ -78,7 +93,9 @@ pub fn update_docs(op: TransformOperation) -> TransformOperation {
             One DynamoDB write and **zero S3 operations**: the object key is \
             `{owner_id}/{item_id}` and never changes, so this is O(1) regardless \
             of subtree size. Moving a folder into itself or a descendant returns \
-            400 (cycle prevention).",
+            400 (cycle prevention).\n\n\
+            Set `move_to_root: true` to move the item to the library root; it is \
+            mutually exclusive with `parent_id`.",
         )
         .summary("Rename or move an item")
         .tag("Storage")
@@ -90,8 +107,9 @@ pub fn delete_item_docs(op: TransformOperation) -> TransformOperation {
             "Permanently delete an item: removes the ITEM (and its index entries) \
             plus the S3 object.\n\n\
             Folders must be empty — a folder with children returns 409 \
-            `FOLDER_NOT_EMPTY` (recursive delete is out of scope). Deleting an \
-            already-deleted item is an idempotent 204.",
+            `FOLDER_NOT_EMPTY` (recursive delete is out of scope).\n\n\
+            Idempotent: returns 204 whether the item was deleted just now, had \
+            already been deleted, or never existed. The delete is safe to retry.",
         )
         .summary("Delete an item")
         .tag("Storage")
@@ -135,6 +153,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_update_move_to_root_moves_to_the_owner_root() {
+        let repo = MockDynamoDbRepository::new()
+            .with_get_item_response(Ok(Some(Item {
+                parent_id: "f1".into(),
+                ..file()
+            })))
+            .with_update_item_response(Ok(Item {
+                parent_id: format!("ROOT#{OWNER}"),
+                ..file()
+            }));
+
+        update(
+            State(state(repo.clone(), MockS3Repository::new())),
+            StorageUser(OWNER.to_string()),
+            Path(ItemPathParams {
+                owner_id: OWNER.to_string(),
+                item_id: "i1".to_string(),
+            }),
+            Json(RenameRequest {
+                name: None,
+                parent_id: None,
+                move_to_root: Some(true),
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            repo.update_item_calls()[0].2.as_deref(),
+            Some(&*format!("ROOT#{OWNER}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_rejects_move_to_root_with_parent_id() {
+        let repo = MockDynamoDbRepository::new();
+        repo.set_strict_mode(true);
+
+        let error = update(
+            State(state(repo, MockS3Repository::new())),
+            StorageUser(OWNER.to_string()),
+            Path(ItemPathParams {
+                owner_id: OWNER.to_string(),
+                item_id: "i1".to_string(),
+            }),
+            Json(RenameRequest {
+                name: None,
+                parent_id: Some("f1".to_string()),
+                move_to_root: Some(true),
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn test_rename_returns_updated_detail() {
         let repo = MockDynamoDbRepository::new().with_get_item_response(Ok(Some(file())));
 
@@ -148,6 +224,7 @@ mod tests {
             Json(RenameRequest {
                 name: Some("renamed.jpg".to_string()),
                 parent_id: None,
+                move_to_root: None,
             }),
         )
         .await
@@ -224,6 +301,7 @@ mod tests {
             Json(RenameRequest {
                 name: Some("x.jpg".to_string()),
                 parent_id: None,
+                move_to_root: None,
             }),
         )
         .await

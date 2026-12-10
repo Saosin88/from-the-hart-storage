@@ -1,11 +1,9 @@
 use crate::error::StorageError;
 use crate::repository::{DynamoDbRepositoryTrait, S3RepositoryTrait};
+use crate::service::models::{Item, ThumbnailState};
 
-/// Hard delete a file or an empty folder.
-///
-/// Order matters: the S3 delete is idempotent and runs first, so a DynamoDB
-/// failure leaves the item pointing at bytes that may already be gone (visible
-/// error, retryable) instead of orphaning bytes with no metadata.
+/// Hard delete a file or an empty folder. Bytes first, so a DynamoDB failure
+/// retries against gone bytes instead of orphaning them.
 pub async fn hard_delete(
     repo: &(impl DynamoDbRepositoryTrait + ?Sized),
     s3_repo: &(impl S3RepositoryTrait + ?Sized),
@@ -31,11 +29,66 @@ pub async fn hard_delete(
                 context: format!("folder {item_id} has {children} direct children"),
             });
         }
-    } else {
-        s3_repo.delete_object(bucket, &item.s3_key()).await?;
     }
 
-    repo.delete_item(item_id).await
+    purge_item_unchecked(repo, s3_repo, bucket, &item).await
+}
+
+/// Delete the item's bytes: the object plus its thumbnail when one exists.
+/// Folders have none. Idempotent.
+pub async fn delete_bytes(
+    s3_repo: &(impl S3RepositoryTrait + ?Sized),
+    bucket: &str,
+    item: &Item,
+) -> Result<(), StorageError> {
+    if item.is_folder() {
+        return Ok(());
+    }
+
+    let key = item.s3_key();
+
+    // Independent objects and both idempotent: one round trip instead of two, and
+    // a partial failure simply retries.
+    if item.thumbnail_state == ThumbnailState::Ready {
+        let thumbnail_key = item.thumbnail_key();
+        tokio::try_join!(
+            s3_repo.delete_object(bucket, &key),
+            s3_repo.delete_object(bucket, &thumbnail_key),
+        )?;
+    } else {
+        s3_repo.delete_object(bucket, &key).await?;
+    }
+
+    Ok(())
+}
+
+/// # Safety
+/// No ownership, emptiness, or trash check — callers MUST validate first.
+pub async fn purge_item_unchecked(
+    repo: &(impl DynamoDbRepositoryTrait + ?Sized),
+    s3_repo: &(impl S3RepositoryTrait + ?Sized),
+    bucket: &str,
+    item: &Item,
+) -> Result<(), StorageError> {
+    delete_bytes(s3_repo, bucket, item).await?;
+    repo.delete_item(&item.item_id).await
+}
+
+/// Purge a trashed item: conditional row delete first (so a concurrently
+/// restored item survives), then its bytes. `false` when it was restored.
+pub async fn purge_trashed_item(
+    repo: &(impl DynamoDbRepositoryTrait + ?Sized),
+    s3_repo: &(impl S3RepositoryTrait + ?Sized),
+    bucket: &str,
+    item: &Item,
+) -> Result<bool, StorageError> {
+    if !repo.delete_item_if_trashed(&item.item_id).await? {
+        tracing::info!(item = %item.item_id, "Skipping purge: item is no longer trashed");
+        return Ok(false);
+    }
+
+    delete_bytes(s3_repo, bucket, item).await?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -154,5 +207,152 @@ mod tests {
         delete(&ddb, &s3, OWNER, "i1").await.unwrap();
 
         assert_eq!(ddb.delete_item_calls(), vec!["i1"]);
+    }
+
+    fn thumbnailed(owner: &str) -> Item {
+        Item {
+            thumbnail_state: ThumbnailState::Ready,
+            ..file(owner)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_file_also_deletes_its_thumbnail() {
+        let ddb =
+            MockDynamoDbRepository::new().with_get_item_response(Ok(Some(thumbnailed(OWNER))));
+        let s3 = MockS3Repository::new();
+
+        delete(&ddb, &s3, OWNER, "i1").await.unwrap();
+
+        let mut deleted = s3.delete_object_calls();
+        deleted.sort();
+        assert_eq!(
+            deleted,
+            vec![
+                ("bucket".to_string(), format!("{OWNER}/i1")),
+                ("bucket".to_string(), format!("{OWNER}/i1_thumb")),
+            ],
+            "object and derivative are both removed (order is not a promise)"
+        );
+        assert_eq!(ddb.delete_item_calls(), vec!["i1"]);
+    }
+
+    #[tokio::test]
+    async fn test_delete_skips_thumbnail_when_never_generated() {
+        for state in [ThumbnailState::Pending, ThumbnailState::None] {
+            let item = Item {
+                thumbnail_state: state,
+                ..file(OWNER)
+            };
+            let ddb = MockDynamoDbRepository::new().with_get_item_response(Ok(Some(item)));
+            let s3 = MockS3Repository::new();
+
+            delete(&ddb, &s3, OWNER, "i1").await.unwrap();
+
+            assert_eq!(s3.delete_object_calls().len(), 1, "{state:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_purge_unchecked_is_idempotent() {
+        let item = thumbnailed(OWNER);
+        let ddb = MockDynamoDbRepository::new();
+        let s3 = MockS3Repository::new();
+
+        purge_item_unchecked(&ddb, &s3, "bucket", &item)
+            .await
+            .unwrap();
+        purge_item_unchecked(&ddb, &s3, "bucket", &item)
+            .await
+            .unwrap();
+
+        assert_eq!(ddb.delete_item_calls(), vec!["i1", "i1"]);
+    }
+
+    #[tokio::test]
+    async fn test_delete_bytes_propagates_an_s3_failure() {
+        let s3 = MockS3Repository::new().with_delete_object_response(Err(StorageError::S3 {
+            context: "delete failed".into(),
+            source: anyhow::anyhow!("io"),
+        }));
+
+        let error = delete_bytes(&s3, "bucket", &thumbnailed(OWNER))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, StorageError::S3 { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_purge_unchecked_removes_bytes_before_the_row() {
+        // REQ-TH1 ordering: a row-delete failure must leave no orphaned bytes.
+        let ddb =
+            MockDynamoDbRepository::new().with_delete_item_response(Err(StorageError::DynamoDb {
+                context: "row delete failed".into(),
+                source: None,
+            }));
+        let s3 = MockS3Repository::new();
+
+        let error = purge_item_unchecked(&ddb, &s3, "bucket", &thumbnailed(OWNER))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, StorageError::DynamoDb { .. }));
+        assert_eq!(
+            s3.delete_object_calls().len(),
+            2,
+            "both objects were removed before the row write failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_purge_trashed_item_propagates_a_repository_error() {
+        let ddb = MockDynamoDbRepository::new().with_delete_item_if_trashed_response(Err(
+            StorageError::DynamoDb {
+                context: "conditional delete failed".into(),
+                source: None,
+            },
+        ));
+        let s3 = MockS3Repository::new();
+
+        let error = purge_trashed_item(&ddb, &s3, "bucket", &thumbnailed(OWNER))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, StorageError::DynamoDb { .. }));
+        assert!(
+            s3.delete_object_calls().is_empty(),
+            "bytes are untouched when the guard errors"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_purge_trashed_item_deletes_row_then_bytes() {
+        let ddb = MockDynamoDbRepository::new().with_delete_item_if_trashed_response(Ok(true));
+        let s3 = MockS3Repository::new();
+
+        let purged = purge_trashed_item(&ddb, &s3, "bucket", &thumbnailed(OWNER))
+            .await
+            .unwrap();
+
+        assert!(purged);
+        assert_eq!(ddb.delete_item_if_trashed_calls(), vec!["i1"]);
+        assert_eq!(s3.delete_object_calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_purge_trashed_item_skips_a_restored_item() {
+        let ddb = MockDynamoDbRepository::new().with_delete_item_if_trashed_response(Ok(false));
+        let s3 = MockS3Repository::new();
+
+        let purged = purge_trashed_item(&ddb, &s3, "bucket", &thumbnailed(OWNER))
+            .await
+            .unwrap();
+
+        assert!(!purged, "restored item must survive");
+        assert!(
+            s3.delete_object_calls().is_empty(),
+            "bytes untouched when the condition fails"
+        );
     }
 }

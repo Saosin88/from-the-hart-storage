@@ -6,7 +6,7 @@ edition = "2024"
 [features]
 default = ["http", "sqs"]
 http = ["axum", "tower", "tower-http", "lambda_http", "aide"]
-sqs = ["lambda_runtime", "aws_lambda_events", "aws-sdk-sqs", "imagesize", "kamadak-exif", "lofty", "lopdf", "image"]
+sqs = ["lambda_runtime", "aws_lambda_events", "aws-sdk-sqs", "imagesize", "kamadak-exif", "lofty", "lopdf", "image", "webp"]
 
 [dependencies]
 # HTTP-specific dependencies
@@ -25,6 +25,7 @@ kamadak-exif = { version = "0.6", optional = true }
 lofty = { version = "0.25", optional = true }  # audio duration/tags (mp3/m4a/flac/ogg), pure Rust
 lopdf = { version = "0.39", optional = true }  # PDF page count/author, pure Rust
 image = { version = "0.25", optional = true }  # thumbnail resize/encode
+webp = { version = "0.3", optional = true, features = ["image"] }  # lossy WebP needs C libwebp; image crate encodes lossless only
 
 # Core dependencies (always included)
 uuid = { version = "1", features = ["v4", "serde"] }  # stable item_id (D2)

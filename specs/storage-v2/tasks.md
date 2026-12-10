@@ -1,5 +1,7 @@
 # Storage v2 — Tasks
 
+> **Superseded in part by [`specs/storage-hardening/`](../storage-hardening/requirements.md):** thumbnails are WebP with a persisted `thumbnail_state` (not `thumbnail_ready`/JPEG), ITEMs no longer carry a `ttl` (an hourly sweeper purges trashed bytes), S3 versioning is suspended with lifecycle rules, and uploads enforce a MIME allowlist. Anything below describing those areas is the state as of this spec, kept for the reasoning.
+
 > **Status:** ✅ Implemented — see "Implementation Notes & Spec Drift" at the end.
 > Traceability: each task references `US#`/`REQ-*`/`NFR-*`/`SC-*` from `requirements.md` and section numbers from `design.md`. RED steps encode the matching `AC-###` from requirements §14. Every code task is RED/GREEN/REFACTOR.
 
@@ -379,7 +381,7 @@ Recorded after implementation (2026-12-04). Everything below is a deliberate, sm
 
 - **GSI projections carry 12 attributes (`list_projection`).** `design.md` §4.5 now documents the full set: `item_id`, `parent_id`, `name`, `kind`, `owner_id`, `size_bytes`, `media_type`, `content_type`, `created_date`, `sort_date`, `thumbnail_ready`, `trash`. `media_metadata` is still base-table only (the list/detail split holds).
 - **`ITEM` gained `trashed_date: Option<i64>`.** `design.md` §4.2 has no field for the trash-index sort key (`{deleted_at}#{item_id}`) and §4.4 only defines `ttl` as the expiry. The trash ordering value is stored explicitly; `ttl = trashed_date + 30 days`.
-- **DynamoDB module uses inline `hash_key`/`range_key`, not `key_schema` blocks.** AWS provider 6.20.0 marks `hash_key`/`range_key` deprecated ("Use `key_schema` instead") but does **not** yet support `key_schema` blocks in `global_secondary_index`, so inline is the only working syntax — premature deprecation; upgrade the provider to clear the warnings.
+- **DynamoDB module uses inline `hash_key`/`range_key`, not `key_schema` blocks.** *(Resolved by the storage-hardening spec: provider 6.75.0 supports `key_schema` blocks in `global_secondary_index`, so the GSIs were converted and the deprecation warnings cleared. The table's own primary key stays inline — the provider has no table-level `key_schema`.)*
 
 ### Behaviour
 

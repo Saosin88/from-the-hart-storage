@@ -1,7 +1,8 @@
 use crate::config::MAX_BULK_ITEMS;
 use crate::error::StorageError;
 use crate::repository::{DynamoDbRepositoryTrait, S3RepositoryTrait};
-use crate::service::file::rename;
+use crate::service::file::delete::delete_bytes;
+use crate::service::file::rename::{self, MoveTarget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BulkAction {
@@ -47,7 +48,10 @@ impl BulkItemResult {
 }
 
 /// Validate the request shape before doing any work.
-pub fn validate_batch(item_ids: &[String], parent_id: Option<&str>) -> Result<(), StorageError> {
+pub fn validate_batch(
+    item_ids: &[String],
+    target: Option<&MoveTarget<'_>>,
+) -> Result<(), StorageError> {
     if item_ids.is_empty() {
         return Err(StorageError::InvalidRequest {
             context: "items must not be empty".to_string(),
@@ -66,7 +70,7 @@ pub fn validate_batch(item_ids: &[String], parent_id: Option<&str>) -> Result<()
             source: None,
         });
     }
-    if parent_id.is_some_and(str::is_empty) {
+    if matches!(target, Some(MoveTarget::Folder(parent_id)) if parent_id.is_empty()) {
         return Err(StorageError::InvalidRequest {
             context: "parent_id must not be empty".to_string(),
             source: None,
@@ -84,13 +88,13 @@ pub async fn bulk(
     owner_id: &str,
     action: BulkAction,
     item_ids: &[String],
-    parent_id: Option<&str>,
+    target: Option<MoveTarget<'_>>,
 ) -> Result<Vec<BulkItemResult>, StorageError> {
-    validate_batch(item_ids, parent_id)?;
+    validate_batch(item_ids, target.as_ref())?;
 
-    if action == BulkAction::Move && parent_id.is_none() {
+    if action == BulkAction::Move && target.is_none() {
         return Err(StorageError::InvalidRequest {
-            context: "move requires parent_id".to_string(),
+            context: "move requires parent_id or move_to_root".to_string(),
             source: None,
         });
     }
@@ -98,11 +102,11 @@ pub async fn bulk(
     match action {
         BulkAction::Delete => bulk_delete(repo, s3_repo, bucket, owner_id, item_ids).await,
         BulkAction::Move => {
-            let parent_id = parent_id.expect("validated above");
+            let target = target.expect("validated above");
             let mut results = Vec::with_capacity(item_ids.len());
 
             for item_id in item_ids {
-                match rename::rename(repo, owner_id, item_id, None, Some(parent_id)).await {
+                match rename::rename(repo, owner_id, item_id, None, Some(target)).await {
                     Ok(_) => results.push(BulkItemResult::ok(item_id)),
                     Err(e) => results.push(BulkItemResult::failed(item_id, e)),
                 }
@@ -144,9 +148,9 @@ async fn bulk_delete(
                 ));
             }
             Some(item) => {
-                if !item.is_folder() {
-                    s3_repo.delete_object(bucket, &item.s3_key()).await?;
-                }
+                // Bytes first (file + thumbnail), rows batched below — keeps the
+                // S3-first-then-row ordering while avoiding N single row deletes.
+                delete_bytes(s3_repo, bucket, &item).await?;
                 deletable.push(item_id.clone());
                 results.push(BulkItemResult::ok(item_id));
             }
@@ -190,7 +194,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_bulk_delete_reports_per_item_and_batches_removals() {
+    async fn test_bulk_delete_reports_per_item_and_deletes_rows() {
         let ddb = MockDynamoDbRepository::new()
             .with_get_item_response(Ok(Some(file("a", OWNER))))
             .with_get_item_response(Ok(Some(file("b", OTHER_OWNER))))
@@ -214,7 +218,39 @@ mod tests {
         assert!(results[1].error.as_deref().unwrap().contains("not found"));
         assert_eq!(results[2].status, "ok", "already deleted is a no-op");
         assert_eq!(ddb.delete_items_calls(), vec![vec!["a".to_string()]]);
+        assert!(ddb.delete_item_calls().is_empty(), "rows are batched");
         assert_eq!(s3.delete_object_calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_bulk_delete_also_deletes_thumbnails() {
+        let thumbnailed = Item {
+            thumbnail_state: crate::service::models::ThumbnailState::Ready,
+            ..file("a", OWNER)
+        };
+        let ddb = MockDynamoDbRepository::new().with_get_item_response(Ok(Some(thumbnailed)));
+        let s3 = MockS3Repository::new();
+
+        bulk(
+            &ddb,
+            &s3,
+            "bucket",
+            OWNER,
+            BulkAction::Delete,
+            &["a".into()],
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            s3.delete_object_calls(),
+            vec![
+                ("bucket".to_string(), format!("{OWNER}/a")),
+                ("bucket".to_string(), format!("{OWNER}/a_thumb")),
+            ]
+        );
+        assert_eq!(ddb.delete_items_calls(), vec![vec!["a".to_string()]]);
     }
 
     #[tokio::test]
@@ -238,7 +274,7 @@ mod tests {
 
         assert_eq!(results[0].status, "failed");
         assert!(results[0].error.as_deref().unwrap().contains("not empty"));
-        assert!(ddb.delete_items_calls().is_empty());
+        assert!(ddb.delete_item_calls().is_empty());
     }
 
     #[tokio::test]
@@ -255,13 +291,42 @@ mod tests {
             OWNER,
             BulkAction::Move,
             &["a".into()],
-            Some("dest"),
+            Some(MoveTarget::Folder("dest")),
         )
         .await
         .unwrap();
 
         assert_eq!(results[0].status, "ok");
         assert_eq!(ddb.update_item_calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_bulk_move_to_root_targets_the_owner_root() {
+        let ddb = MockDynamoDbRepository::new()
+            .with_get_item_response(Ok(Some(Item {
+                parent_id: "f1".into(),
+                ..file("a", OWNER)
+            })))
+            .with_update_item_response(Ok(file("a", OWNER)));
+        let s3 = MockS3Repository::new();
+
+        let results = bulk(
+            &ddb,
+            &s3,
+            "bucket",
+            OWNER,
+            BulkAction::Move,
+            &["a".into()],
+            Some(MoveTarget::Root),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(results[0].status, "ok");
+        assert_eq!(
+            ddb.update_item_calls()[0].2.as_deref(),
+            Some(&*Item::root_parent_id(OWNER))
+        );
     }
 
     #[tokio::test]
@@ -287,6 +352,72 @@ mod tests {
             oversized,
             Err(StorageError::InvalidRequest { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn test_empty_ids_and_empty_parent_are_rejected() {
+        let ddb = MockDynamoDbRepository::new();
+        ddb.set_strict_mode(true);
+        let s3 = MockS3Repository::new();
+        s3.set_strict_mode(true);
+
+        let empty_id = bulk(
+            &ddb,
+            &s3,
+            "bucket",
+            OWNER,
+            BulkAction::Delete,
+            &[String::new()],
+            None,
+        )
+        .await;
+        assert!(matches!(empty_id, Err(StorageError::InvalidRequest { .. })));
+
+        let empty_parent = bulk(
+            &ddb,
+            &s3,
+            "bucket",
+            OWNER,
+            BulkAction::Move,
+            &["a".into()],
+            Some(MoveTarget::Folder("")),
+        )
+        .await;
+        assert!(matches!(
+            empty_parent,
+            Err(StorageError::InvalidRequest { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_bulk_move_reports_a_per_item_failure() {
+        // A trashed item is not visible to rename, so that item fails while the
+        // response as a whole still succeeds (AC-13).
+        let ddb = MockDynamoDbRepository::new().with_get_item_response(Ok(Some(Item {
+            trash: true,
+            ..file("a", OWNER)
+        })));
+        let s3 = MockS3Repository::new();
+
+        let results = bulk(
+            &ddb,
+            &s3,
+            "bucket",
+            OWNER,
+            BulkAction::Move,
+            &["a".into()],
+            Some(MoveTarget::Folder("dest")),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(results[0].status, "failed");
+        assert!(
+            results[0].error.as_deref().unwrap().contains("not found"),
+            "{:?}",
+            results[0].error
+        );
+        assert!(ddb.update_item_calls().is_empty());
     }
 
     #[tokio::test]

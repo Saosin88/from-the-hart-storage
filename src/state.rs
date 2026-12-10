@@ -33,6 +33,8 @@ pub struct AppState {
     pub cloudfront_signer: Option<Arc<CloudFrontSigner>>,
     #[cfg(feature = "http")]
     pub cloudfront_domain: Option<String>,
+    /// Kill switch for the expired-trash sweeper (env `SWEEPER_ENABLED`).
+    pub sweeper_enabled: bool,
     pub start_time: std::time::Instant,
 }
 
@@ -57,6 +59,7 @@ impl AppState {
             cloudfront_signer: None,
             #[cfg(feature = "http")]
             cloudfront_domain: None,
+            sweeper_enabled: false,
             start_time: std::time::Instant::now(),
         }
     }
@@ -69,6 +72,13 @@ impl AppState {
     ) -> Self {
         self.s3_repository = Some(s3_repository);
         self.bucket = Some(bucket);
+        self
+    }
+
+    /// Enabled only after the first verified end-to-end sweep (design §8.3).
+    #[must_use]
+    pub const fn with_sweeper(mut self, enabled: bool) -> Self {
+        self.sweeper_enabled = enabled;
         self
     }
 

@@ -108,3 +108,33 @@ variable "secondary_event_source_max_concurrency" {
   type        = number
   default     = 2
 }
+
+variable "tertiary_event_source_arn" {
+  description = "ARN of a third event source (e.g., the maintenance SQS queue) for an additional event source mapping"
+  type        = string
+  default     = null
+}
+
+variable "tertiary_event_source_enabled" {
+  description = "Whether to create the tertiary event source mapping. `count` needs a plan-time-known value, and an ARN from a resource created in the same apply is unknown, so this cannot be inferred from tertiary_event_source_arn."
+  type        = bool
+  default     = false
+}
+
+variable "tertiary_event_source_batch_size" {
+  description = "Batch size for the tertiary event source mapping"
+  type        = number
+  default     = 1
+}
+
+variable "tertiary_event_source_batching_window" {
+  description = "Maximum batching window in seconds for the tertiary event source mapping"
+  type        = number
+  default     = 0
+}
+
+variable "tertiary_event_source_max_concurrency" {
+  description = "Maximum concurrency for the tertiary event source mapping"
+  type        = number
+  default     = 1
+}

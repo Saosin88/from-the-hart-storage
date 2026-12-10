@@ -5,7 +5,7 @@ Rust microservice for the storage domain: files and folders with stable UUID ide
 ## Architecture
 
 - **HTTP API** (Axum) — upload intents, folder browse, item detail, media timeline, trash/restore, rename/move, bulk ops, batch signing
-- **SQS Worker** (Lambda) — S3 upload events → intent lookup → metadata extraction → DynamoDB ITEM + GSIs; plus thumbnail jobs from a second queue (same binary, dispatch by message type)
+- **SQS Worker** (Lambda) — S3 upload events → intent lookup → metadata extraction → DynamoDB ITEM + GSIs; thumbnail jobs from a second queue and an hourly **trash sweeper** trigger from a third (same binary, dispatch by message type)
 - **Data plane** — bytes never transit the API: uploads go direct to S3 via presigned `PUT`, downloads via per-file CloudFront signed URLs
 - **Two deployment targets** — Lambda (serverless) and Docker (local/ECS)
 - **OpenAPI/Swagger** docs auto-generated from schemas via [Aide](https://github.com/tamasfe/aide)
@@ -27,7 +27,9 @@ S3 keys are flat and immutable: `{owner_id}/{item_id}` (thumbnail: `{owner_id}/{
 | `children-index` | `PARENT#{parent_id}` → `{type_rank}#{sort}#{item_id}` | Folder browse, folder summary |
 | `media-index` (sparse) | `OWNER#{owner_id}#MEDIA` → `{sort_date}#{item_id}` | Media timeline |
 | `shared-with-me-index` (sparse) | `RECIPIENT#{recipient_id}` → `GRANT#…` | Grants received (deferred) |
-| `trash-index` (sparse) | `TRASH#{owner_id}` → `{trashed_date}#{item_id}` | Trash list |
+| `trash-index` (sparse) | `TRASH#{owner_id}` → `{trashed_date}#{item_id}` | Trash list, hourly sweeper scan |
+
+S3 holds large originals in `STANDARD` and transitions anything ≥ 128 KB to `STANDARD_IA` after 30 days (thumbnails and small images stay `STANDARD`, where IA's 128 KB minimum bill would cost more). Versioning is **suspended** — keys are immutable UUIDs, so history is pure cost — and a lifecycle rule expires any pre-existing noncurrent versions and delete markers. All objects are served with `X-Content-Type-Options: nosniff`.
 
 ## Tech Stack
 
@@ -36,7 +38,8 @@ S3 keys are flat and immutable: `{owner_id}/{item_id}` (thumbnail: `{owner_id}/{
 - **AWS SDK:** `aws-sdk-s3`, `aws-sdk-dynamodb`, `aws-sdk-ssm`
 - **Lambda:** `lambda_http` (HTTP), `lambda_runtime` + `aws_lambda_events` (SQS)
 - **Metadata:** `imagesize` + `kamadak-exif` (images), `lofty` (audio), `lopdf` (PDF) — SQS feature
-- **Thumbnails:** `image` (resize/encode) — SQS feature. No `ffmpeg`: video metadata and poster frames are a follow-up milestone
+- **Thumbnails:** `image` (resize) + `webp`/libwebp (encode) — SQS feature. No `ffmpeg`: video metadata and poster frames are a follow-up milestone
+- **Thumbnail encoding:** lossy WebP (q80) for opaque sources, lossless WebP when the source has alpha; skipped when the source already fits in 512 px or the derivative would not be smaller
 - **API Docs:** Aide with OpenAPI + Swagger UI
 - **Logging:** `tracing` + `tracing-subscriber` (JSON, file+line, thread IDs, `tracing-error`)
 - **Error:** `thiserror` (domain errors), `anyhow` (internal)
@@ -85,8 +88,11 @@ All protected routes require the `storage` entitlement, the `owner` role, and `o
 | `GET` | `/storage/{owner_id}/trash` | Trashed items |
 | `PATCH` | `/storage/{owner_id}/{item_id}` | Rename / move (one write, no S3 ops) |
 | `DELETE` | `/storage/{owner_id}/{item_id}` | Hard delete (folders must be empty → 409) |
-| `POST` | `/storage/{owner_id}/{item_id}/trash` | Soft delete (TTL + trash index) |
+| `POST` | `/storage/{owner_id}/{item_id}/trash` | Soft delete (trash index; folders must be empty → 409) |
 | `POST` | `/storage/{owner_id}/{item_id}/restore` | Restore from trash |
+| `POST` | `/storage/{owner_id}/trash/purge` | Permanently delete every trashed item (`{deleted, failed[], truncated}`, always 200; re-call while `truncated`) |
+
+Trashed items are restorable for **30 days**; an hourly EventBridge cron then deletes their bytes and rows through the same purge primitive (deterministic, not DynamoDB-TTL — TTL is enabled for `INTENT` expiry only). A trashing folder must be empty (`409 FOLDER_NOT_EMPTY`).
 | `POST` | `/storage/bulk` | Bulk delete / move with per-item results |
 | `POST` | `/storage/signed-urls` | Batch-sign N file/thumbnail URLs |
 | `GET` | `/storage/documentation/swagger` | Swagger UI |
@@ -110,7 +116,7 @@ Errors always use the envelope `{"error":{"code","message","details","requestId"
 |------------|--------|--------|---------------|
 | `Dockerfile` | Local/ECS/Cloud Run | `from-the-hart-storage` (main.rs) | `release` |
 | `Dockerfile.lambda.http` | Lambda Function URL | `bootstrap_http` | `release-dev` |
-| `Dockerfile.lambda.sqs` | Lambda SQS trigger (s3-events + thumbnails) | `bootstrap_sqs` | `release-dev` |
+| `Dockerfile.lambda.sqs` | Lambda SQS trigger (s3-events + thumbnails + maintenance) | `bootstrap_sqs` | `release-dev` |
 
 ```bash
 docker build -t storage .                      # Local/ECS
@@ -121,7 +127,7 @@ docker build -f Dockerfile.lambda.sqs -t storage-sqs .     # Lambda SQS
 ## Feature Flags
 
 - `http` — Axum HTTP server + OpenAPI docs + CloudFront signer + S3 presigning
-- `sqs` — Lambda SQS handler + metadata extraction (`imagesize`, `kamadak-exif`, `lofty`, `lopdf`) + thumbnails (`image`)
+- `sqs` — Lambda SQS handler + metadata extraction (`imagesize`, `kamadak-exif`, `lofty`, `lopdf`) + thumbnails (`image`, `webp`)
 - Default: both enabled
 - Lambda builds: `--no-default-features --features http` or `--no-default-features --features sqs`
 
@@ -138,6 +144,7 @@ docker build -f Dockerfile.lambda.sqs -t storage-sqs .     # Lambda SQS
 | `APP_CLOUDFRONT_KEY_PAIR_ID` | Yes (signed URLs) | CloudFront key pair ID |
 | `APP_CLOUDFRONT_PRIVATE_KEY_SSM_PATH` | No | SSM path for the signing private key |
 | `APP_THUMBNAIL_QUEUE_URL` | SQS worker | Thumbnails queue that receives thumbnail jobs |
+| `SWEEPER_ENABLED` | No | `true` lets the hourly maintenance message purge expired trash; unset/`false` is a no-op (flip after the first verified sweep) |
 | `APP_TIMEZONE` | No | IANA timezone (default: UTC) |
 | `RUST_LOG` | No | Tracing filter (default: `info`) |
 

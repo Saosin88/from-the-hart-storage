@@ -7,15 +7,16 @@ use base64::Engine;
 use crate::{
     config::config,
     error::StorageError,
-    service::models::{Grant, Intent, Item},
+    service::models::{Grant, Intent, Item, ThumbnailState},
 };
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::utils::{
-    children_gsi_sk, dynamo_item_to_grant, dynamo_item_to_intent, dynamo_item_to_item,
-    intent_to_dynamo_item, item_pk, item_to_dynamo_item, media_gsi_pk, media_gsi_sk, owner_pk,
-    shared_with_me_gsi_pk, trash_gsi_pk, trash_gsi_sk,
+    children_gsi_pk, children_gsi_sk, dynamo_item_to_grant, dynamo_item_to_intent,
+    dynamo_item_to_item, intent_to_dynamo_item, item_pk, item_to_dynamo_item, media_gsi_pk,
+    media_gsi_sk, owner_pk, shared_with_me_gsi_pk, trash_gsi_pk, trash_gsi_sk,
 };
 
 const ITEM_SK: &str = "META";
@@ -62,26 +63,7 @@ impl DynamoDbRepository {
             query = query.index_name(index);
         }
 
-        if let Some(cursor_str) = cursor
-            && !cursor_str.is_empty()
-        {
-            let decoded = base64::prelude::BASE64_STANDARD
-                .decode(cursor_str)
-                .map_err(|e| StorageError::InvalidRequest {
-                    context: "Invalid cursor format".to_string(),
-                    source: Some(e.into()),
-                })?;
-            let json: serde_json::Value =
-                serde_json::from_slice(&decoded).map_err(|e| StorageError::InvalidRequest {
-                    context: "Invalid cursor JSON".to_string(),
-                    source: Some(e.into()),
-                })?;
-            let key = super::utils::json_to_dynamo_key(&json).map_err(|e| {
-                StorageError::InvalidRequest {
-                    context: "Invalid cursor data".to_string(),
-                    source: Some(e),
-                }
-            })?;
+        if let Some(key) = decode_cursor(cursor.as_deref())? {
             query = query.set_exclusive_start_key(Some(key));
         }
 
@@ -97,19 +79,7 @@ impl DynamoDbRepository {
             .map(dynamo_item_to_item)
             .collect::<Result<Vec<Item>, StorageError>>()?;
 
-        let next_cursor = match output.last_evaluated_key {
-            Some(key) if !key.is_empty() => {
-                let json = super::utils::dynamo_key_to_json(&key);
-                let bytes = serde_json::to_vec(&json).map_err(|e| StorageError::Serialization {
-                    context: "Failed to serialize cursor".to_string(),
-                    source: e.into(),
-                })?;
-                Some(base64::prelude::BASE64_STANDARD.encode(bytes))
-            }
-            _ => None,
-        };
-
-        Ok((items, next_cursor))
+        Ok((items, encode_cursor(output.last_evaluated_key)?))
     }
 
     /// BatchWriteItem with retry of unprocessed items (NFR-1/NFR-5: no transactions).
@@ -219,7 +189,7 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
             .expression_attribute_values(":parent_id", AttributeValue::S(updated.parent_id.clone()))
             .expression_attribute_values(
                 ":gsi1pk",
-                AttributeValue::S(super::utils::children_gsi_pk(&updated.parent_id)),
+                AttributeValue::S(children_gsi_pk(&updated.parent_id)),
             )
             .expression_attribute_values(":gsi1sk", AttributeValue::S(children_gsi_sk(&updated)))
             .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew)
@@ -272,115 +242,99 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
         self.batch_write(requests).await
     }
 
-    async fn set_trash(&self, item: &Item, ttl: Option<i64>) -> Result<Item, StorageError> {
-        let output = match ttl {
-            Some(ttl) => {
-                let mut trashed = item.clone();
-                trashed.trash = true;
-                trashed.ttl = Some(ttl);
-                trashed.trashed_date = Some(crate::utils::time::now_as_unix_millis());
+    async fn set_trash(&self, item: &Item, trash: bool) -> Result<Item, StorageError> {
+        // Sparse-index swap: a trashed item leaves browse and timeline, and
+        // rejoins them on restore. No `ttl` either way — the sweeper owns expiry.
+        let output = if trash {
+            let trashed = Item {
+                trash: true,
+                trashed_date: Some(crate::utils::time::now_as_unix_millis()),
+                ..item.clone()
+            };
+            let names = HashMap::from([
+                ("#trash".to_string(), "trash".to_string()),
+                ("#trashed_date".to_string(), "trashed_date".to_string()),
+                ("#gsi1pk".to_string(), "GSI1PK".to_string()),
+                ("#gsi1sk".to_string(), "GSI1SK".to_string()),
+                ("#gsi2pk".to_string(), "GSI2PK".to_string()),
+                ("#gsi2sk".to_string(), "GSI2SK".to_string()),
+            ]);
+            let values = HashMap::from([
+                (":trash".to_string(), AttributeValue::Bool(true)),
+                (
+                    ":trashed_date".to_string(),
+                    AttributeValue::N(trashed.trashed_date.unwrap_or_default().to_string()),
+                ),
+                (
+                    ":gsi4pk".to_string(),
+                    AttributeValue::S(trash_gsi_pk(&item.owner_id)),
+                ),
+                (
+                    ":gsi4sk".to_string(),
+                    AttributeValue::S(trash_gsi_sk(&trashed)),
+                ),
+            ]);
 
-                let mut expression = String::from(
-                    "SET #trash = :trash, #ttl = :ttl, #trashed_date = :trashed_date, GSI4PK = :gsi4pk, GSI4SK = :gsi4sk",
+            self.client
+                .update_item()
+                .table_name(&self.table_name)
+                .key("PK", AttributeValue::S(item_pk(&item.item_id)))
+                .key("SK", AttributeValue::S(ITEM_SK.to_string()))
+                .update_expression(
+                    "SET #trash = :trash, #trashed_date = :trashed_date, \
+                     GSI4PK = :gsi4pk, GSI4SK = :gsi4sk \
+                     REMOVE #gsi1pk, #gsi1sk, #gsi2pk, #gsi2sk",
+                )
+                .set_expression_attribute_names(Some(names))
+                .set_expression_attribute_values(Some(values))
+                .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew)
+                .send()
+                .await
+        } else {
+            let mut expression =
+                String::from("SET #trash = :trash, GSI1PK = :gsi1pk, GSI1SK = :gsi1sk");
+            let mut names = HashMap::from([("#trash".to_string(), "trash".to_string())]);
+            let mut values = HashMap::from([
+                (":trash".to_string(), AttributeValue::Bool(false)),
+                (
+                    ":gsi1pk".to_string(),
+                    AttributeValue::S(children_gsi_pk(&item.parent_id)),
+                ),
+                (
+                    ":gsi1sk".to_string(),
+                    AttributeValue::S(children_gsi_sk(item)),
+                ),
+            ]);
+
+            if item.is_media() {
+                expression.push_str(", GSI2PK = :gsi2pk, GSI2SK = :gsi2sk");
+                values.insert(
+                    ":gsi2pk".to_string(),
+                    AttributeValue::S(media_gsi_pk(&item.owner_id)),
                 );
-                let mut names = std::collections::HashMap::from([
-                    ("#trash".to_string(), "trash".to_string()),
-                    ("#ttl".to_string(), "ttl".to_string()),
-                    ("#trashed_date".to_string(), "trashed_date".to_string()),
-                ]);
-                let values = std::collections::HashMap::from([
-                    (":trash".to_string(), AttributeValue::Bool(true)),
-                    (":ttl".to_string(), AttributeValue::N(ttl.to_string())),
-                    (
-                        ":trashed_date".to_string(),
-                        AttributeValue::N(trashed.trashed_date.unwrap_or_default().to_string()),
-                    ),
-                    (
-                        ":gsi4pk".to_string(),
-                        AttributeValue::S(trash_gsi_pk(&item.owner_id)),
-                    ),
-                    (
-                        ":gsi4sk".to_string(),
-                        AttributeValue::S(trash_gsi_sk(&trashed)),
-                    ),
-                ]);
-                // Sparse-index swap: a trashed item leaves browse and timeline.
-                for (name, key) in [
-                    ("#gsi1pk", "GSI1PK"),
-                    ("#gsi1sk", "GSI1SK"),
-                    ("#gsi2pk", "GSI2PK"),
-                    ("#gsi2sk", "GSI2SK"),
-                ] {
-                    names.insert(name.to_string(), key.to_string());
-                }
-                expression.push_str(" REMOVE #gsi1pk, #gsi1sk, #gsi2pk, #gsi2sk");
-
-                self.client
-                    .update_item()
-                    .table_name(&self.table_name)
-                    .key("PK", AttributeValue::S(item_pk(&item.item_id)))
-                    .key("SK", AttributeValue::S(ITEM_SK.to_string()))
-                    .update_expression(expression)
-                    .set_expression_attribute_names(Some(names))
-                    .set_expression_attribute_values(Some(values))
-                    .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew)
-                    .send()
-                    .await
+                values.insert(":gsi2sk".to_string(), AttributeValue::S(media_gsi_sk(item)));
             }
-            None => {
-                let mut expression = String::from(
-                    "SET #trash = :trash, GSI1PK = :gsi1pk, GSI1SK = :gsi1sk",
-                );
-                let mut names = std::collections::HashMap::from([(
-                    "#trash".to_string(),
-                    "trash".to_string(),
-                )]);
-                let mut values = std::collections::HashMap::from([
-                    (":trash".to_string(), AttributeValue::Bool(false)),
-                    (
-                        ":gsi1pk".to_string(),
-                        AttributeValue::S(super::utils::children_gsi_pk(&item.parent_id)),
-                    ),
-                    (
-                        ":gsi1sk".to_string(),
-                        AttributeValue::S(children_gsi_sk(item)),
-                    ),
-                ]);
 
-                if item.is_media() {
-                    expression.push_str(", GSI2PK = :gsi2pk, GSI2SK = :gsi2sk");
-                    values.insert(
-                        ":gsi2pk".to_string(),
-                        AttributeValue::S(media_gsi_pk(&item.owner_id)),
-                    );
-                    values.insert(
-                        ":gsi2sk".to_string(),
-                        AttributeValue::S(media_gsi_sk(item)),
-                    );
-                }
-
-                for (name, key) in [
-                    ("#ttl", "ttl"),
-                    ("#trashed_date", "trashed_date"),
-                    ("#gsi4pk", "GSI4PK"),
-                    ("#gsi4sk", "GSI4SK"),
-                ] {
-                    names.insert(name.to_string(), key.to_string());
-                }
-                expression.push_str(" REMOVE #ttl, #trashed_date, #gsi4pk, #gsi4sk");
-
-                self.client
-                    .update_item()
-                    .table_name(&self.table_name)
-                    .key("PK", AttributeValue::S(item_pk(&item.item_id)))
-                    .key("SK", AttributeValue::S(ITEM_SK.to_string()))
-                    .update_expression(expression)
-                    .set_expression_attribute_names(Some(names))
-                    .set_expression_attribute_values(Some(values))
-                    .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew)
-                    .send()
-                    .await
+            for (name, key) in [
+                ("#trashed_date", "trashed_date"),
+                ("#gsi4pk", "GSI4PK"),
+                ("#gsi4sk", "GSI4SK"),
+            ] {
+                names.insert(name.to_string(), key.to_string());
             }
+            expression.push_str(" REMOVE #trashed_date, #gsi4pk, #gsi4sk");
+
+            self.client
+                .update_item()
+                .table_name(&self.table_name)
+                .key("PK", AttributeValue::S(item_pk(&item.item_id)))
+                .key("SK", AttributeValue::S(ITEM_SK.to_string()))
+                .update_expression(expression)
+                .set_expression_attribute_names(Some(names))
+                .set_expression_attribute_values(Some(values))
+                .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew)
+                .send()
+                .await
         }
         .map_err(|e| StorageError::DynamoDb {
             context: format!("Failed to update trash state for {}", item.item_id),
@@ -395,20 +349,24 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
         dynamo_item_to_item(&attrs)
     }
 
-    async fn set_thumbnail_ready(&self, item: &Item) -> Result<Item, StorageError> {
+    async fn set_thumbnail_state(
+        &self,
+        item: &Item,
+        state: ThumbnailState,
+    ) -> Result<Item, StorageError> {
         let output = self
             .client
             .update_item()
             .table_name(&self.table_name)
             .key("PK", AttributeValue::S(item_pk(&item.item_id)))
             .key("SK", AttributeValue::S(ITEM_SK.to_string()))
-            .update_expression("SET thumbnail_ready = :ready")
-            .expression_attribute_values(":ready", AttributeValue::Bool(true))
+            .update_expression("SET thumbnail_state = :state")
+            .expression_attribute_values(":state", AttributeValue::S(state.as_str().to_string()))
             .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew)
             .send()
             .await
             .map_err(|e| StorageError::DynamoDb {
-                context: format!("Failed to set thumbnail_ready on {}", item.item_id),
+                context: format!("Failed to set thumbnail state on {}", item.item_id),
                 source: Some(e.into()),
             })?;
 
@@ -420,6 +378,34 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
         dynamo_item_to_item(&attrs)
     }
 
+    async fn delete_item_if_trashed(&self, item_id: &str) -> Result<bool, StorageError> {
+        let result = self
+            .client
+            .delete_item()
+            .table_name(&self.table_name)
+            .key("PK", AttributeValue::S(item_pk(item_id)))
+            .key("SK", AttributeValue::S(ITEM_SK.to_string()))
+            .condition_expression("trash = :true")
+            .expression_attribute_values(":true", AttributeValue::Bool(true))
+            .send()
+            .await;
+
+        match result {
+            Ok(_) => Ok(true),
+            // Restored between the scan and the delete: leave its bytes alone.
+            Err(e)
+                if e.as_service_error()
+                    .is_some_and(is_conditional_check_failed) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(StorageError::DynamoDb {
+                context: format!("Failed to delete trashed item {item_id}"),
+                source: Some(e.into()),
+            }),
+        }
+    }
+
     async fn query_children(
         &self,
         parent_id: &str,
@@ -429,7 +415,7 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
         self.query_paginated(
             Some("children-index"),
             "GSI1PK = :pk",
-            super::utils::children_gsi_pk(parent_id),
+            children_gsi_pk(parent_id),
             limit,
             cursor,
             true,
@@ -471,6 +457,45 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
         .await
     }
 
+    /// Owner-agnostic sweep of expired trash (ADR-H2). The filter runs on the
+    /// always-projected `GSI4SK`, so no projection change is required.
+    async fn scan_expired_trash(
+        &self,
+        cutoff_ms: i64,
+        limit: i32,
+        cursor: Option<String>,
+    ) -> Result<(Vec<Item>, Option<String>), StorageError> {
+        let mut scan = self
+            .client
+            .scan()
+            .table_name(&self.table_name)
+            .index_name("trash-index")
+            .filter_expression("GSI4SK < :cutoff")
+            .expression_attribute_values(
+                ":cutoff",
+                AttributeValue::S(super::utils::trash_expiry_cutoff(cutoff_ms)),
+            )
+            .limit(limit.clamp(1, 100));
+
+        if let Some(key) = decode_cursor(cursor.as_deref())? {
+            scan = scan.set_exclusive_start_key(Some(key));
+        }
+
+        let output = scan.send().await.map_err(|e| StorageError::DynamoDb {
+            context: format!("Failed to scan expired trash before {cutoff_ms}"),
+            source: Some(e.into()),
+        })?;
+
+        let items = output
+            .items
+            .unwrap_or_default()
+            .iter()
+            .map(dynamo_item_to_item)
+            .collect::<Result<Vec<Item>, StorageError>>()?;
+
+        Ok((items, encode_cursor(output.last_evaluated_key)?))
+    }
+
     async fn count_children(&self, parent_id: &str) -> Result<i32, StorageError> {
         let output = self
             .client
@@ -478,10 +503,7 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
             .table_name(&self.table_name)
             .index_name("children-index")
             .key_condition_expression("GSI1PK = :pk")
-            .expression_attribute_values(
-                ":pk",
-                AttributeValue::S(super::utils::children_gsi_pk(parent_id)),
-            )
+            .expression_attribute_values(":pk", AttributeValue::S(children_gsi_pk(parent_id)))
             .select(Select::Count)
             .send()
             .await
@@ -593,6 +615,58 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
                 source: Some(e.into()),
             })?;
         Ok(())
+    }
+}
+
+/// DynamoDB signals a failed `ConditionExpression` as a specific service error.
+fn is_conditional_check_failed(
+    error: &aws_sdk_dynamodb::operation::delete_item::DeleteItemError,
+) -> bool {
+    error.is_conditional_check_failed_exception()
+}
+
+/// `ExclusiveStartKey` is JSON+base64 in both `Query` and `Scan`, so the two
+/// share one cursor codec.
+fn decode_cursor(
+    cursor: Option<&str>,
+) -> Result<Option<HashMap<String, AttributeValue>>, StorageError> {
+    let Some(cursor_str) = cursor.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+
+    let decoded = base64::prelude::BASE64_STANDARD
+        .decode(cursor_str)
+        .map_err(|e| StorageError::InvalidRequest {
+            context: "Invalid cursor format".to_string(),
+            source: Some(e.into()),
+        })?;
+    let json: serde_json::Value =
+        serde_json::from_slice(&decoded).map_err(|e| StorageError::InvalidRequest {
+            context: "Invalid cursor JSON".to_string(),
+            source: Some(e.into()),
+        })?;
+    let key =
+        super::utils::json_to_dynamo_key(&json).map_err(|e| StorageError::InvalidRequest {
+            context: "Invalid cursor data".to_string(),
+            source: Some(e),
+        })?;
+
+    Ok(Some(key))
+}
+
+fn encode_cursor(
+    key: Option<HashMap<String, AttributeValue>>,
+) -> Result<Option<String>, StorageError> {
+    match key {
+        Some(key) if !key.is_empty() => {
+            let json = super::utils::dynamo_key_to_json(&key);
+            let bytes = serde_json::to_vec(&json).map_err(|e| StorageError::Serialization {
+                context: "Failed to serialize cursor".to_string(),
+                source: e.into(),
+            })?;
+            Ok(Some(base64::prelude::BASE64_STANDARD.encode(bytes)))
+        }
+        _ => Ok(None),
     }
 }
 

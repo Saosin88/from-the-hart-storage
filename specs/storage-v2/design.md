@@ -1,5 +1,7 @@
 # Storage v2 — Design
 
+> **Superseded in part by [`specs/storage-hardening/`](../storage-hardening/requirements.md):** thumbnails are WebP with a persisted `thumbnail_state` (not `thumbnail_ready`/JPEG), ITEMs no longer carry a `ttl` (an hourly sweeper purges trashed bytes), S3 versioning is suspended with lifecycle rules, and uploads enforce a MIME allowlist. Anything below describing those areas is the state as of this spec, kept for the reasoning.
+
 > **Status:** ✅ Approved.
 > Traceability: every decision references `D#` (locked decision), `REQ-*`, `US#`, `NFR-*`, `SC-*`, and `C-*` from `requirements.md`.
 

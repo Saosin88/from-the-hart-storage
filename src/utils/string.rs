@@ -73,9 +73,91 @@ pub fn validate_name(name: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Longest filename kept pre-encoding; longer names are truncated.
+const MAX_DISPOSITION_NAME_CHARS: usize = 200;
+
+/// Sanitized `Content-Disposition` for a download, RFC 5987 encoded. Strips
+/// control characters, quotes, backslashes, and path separators so a name can
+/// never inject a header or a path; falls back to `fallback` when nothing usable
+/// remains (REQ-WR3).
+#[must_use]
+pub fn content_disposition(name: &str, fallback: &str) -> String {
+    let sanitized: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '\\' | '/'))
+        .take(MAX_DISPOSITION_NAME_CHARS)
+        .collect();
+    let trimmed = sanitized.trim();
+
+    let safe = if trimmed.is_empty() {
+        fallback
+    } else {
+        trimmed
+    };
+
+    format!("attachment; filename*=UTF-8''{}", urlencoding::encode(safe))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_content_disposition_is_rfc_5987_attachment() {
+        assert_eq!(
+            content_disposition("cat.jpg", "i1"),
+            "attachment; filename*=UTF-8''cat.jpg"
+        );
+        assert_eq!(
+            content_disposition("holiday photo.jpg", "i1"),
+            "attachment; filename*=UTF-8''holiday%20photo.jpg"
+        );
+        assert_eq!(
+            content_disposition("caf\u{e9}.jpg", "i1"),
+            "attachment; filename*=UTF-8''caf%C3%A9.jpg"
+        );
+    }
+
+    #[test]
+    fn test_content_disposition_strips_header_and_path_characters() {
+        for (hostile, expected) in [
+            ("evil\r\nX-Injected: 1.jpg", "evilX-Injected%3A%201.jpg"),
+            ("quo\"te.jpg", "quote.jpg"),
+            ("back\\slash.jpg", "backslash.jpg"),
+            ("path/sep.jpg", "pathsep.jpg"),
+            ("nul\u{0}.jpg", "nul.jpg"),
+        ] {
+            assert_eq!(
+                content_disposition(hostile, "i1"),
+                format!("attachment; filename*=UTF-8''{expected}"),
+                "{hostile:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_content_disposition_falls_back_and_truncates() {
+        assert_eq!(
+            content_disposition("", "i1"),
+            "attachment; filename*=UTF-8''i1"
+        );
+        assert_eq!(
+            content_disposition("   ", "i1"),
+            "attachment; filename*=UTF-8''i1"
+        );
+        assert_eq!(
+            content_disposition("\"\"\\//", "i1"),
+            "attachment; filename*=UTF-8''i1",
+            "sanitizing to nothing falls back to the item id"
+        );
+
+        let long = "a".repeat(500);
+        let encoded = content_disposition(&long, "i1");
+        assert_eq!(
+            encoded,
+            format!("attachment; filename*=UTF-8''{}", "a".repeat(200))
+        );
+    }
 
     #[test]
     fn test_validate_name_accepts_ordinary_names() {

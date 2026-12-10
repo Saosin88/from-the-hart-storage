@@ -1,13 +1,23 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// `delete` or `move` (move requires `parent_id`).
+/// `delete` or `move`. A move needs exactly one target: `parent_id` or
+/// `move_to_root: true` (they are mutually exclusive).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct BulkRequest {
     pub action: String,
     pub items: Vec<String>,
     #[serde(default)]
     pub parent_id: Option<String>,
+    #[serde(default)]
+    pub move_to_root: Option<bool>,
+}
+
+impl BulkRequest {
+    #[must_use]
+    pub fn to_root(&self) -> bool {
+        self.move_to_root == Some(true)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

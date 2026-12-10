@@ -6,6 +6,40 @@ use crate::utils::time;
 /// Suffix of the thumbnail derivative object: `{owner_id}/{item_id}_thumb`.
 pub const THUMBNAIL_SUFFIX: &str = "_thumb";
 
+/// Persisted thumbnail lifecycle. `None` is terminal — no derivative will ever
+/// exist for the item, so clients stop waiting for one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ThumbnailState {
+    /// Queued; the worker has not finished yet.
+    Pending,
+    /// The derivative exists at `thumbnail_key()`.
+    Ready,
+    /// Not an image, or generation was skipped/failed for good.
+    #[default]
+    None,
+}
+
+impl ThumbnailState {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "PENDING",
+            Self::Ready => "READY",
+            Self::None => "NONE",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "PENDING" => Self::Pending,
+            "READY" => Self::Ready,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Canonical record for a file or folder. `item_id` is stable for the item's
 /// lifetime; the S3 key is `{owner_id}/{item_id}` and never moves on rename.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -24,11 +58,10 @@ pub struct Item {
     /// Timeline order: EXIF capture date when present, else `created_date`.
     pub sort_date: i64,
     pub media_metadata: Option<MediaMetadata>,
-    pub thumbnail_ready: bool,
+    pub thumbnail_state: ThumbnailState,
     pub trash: bool,
-    /// Soft-delete expiry (Unix ms), set with the trash index; `None` when live.
-    pub ttl: Option<i64>,
-    /// When the item was trashed (Unix ms) — orders the trash index.
+    /// When the item was trashed (Unix ms) — the sole expiry signal, and the
+    /// sort key of the trash index.
     pub trashed_date: Option<i64>,
 }
 
@@ -61,9 +94,8 @@ impl Item {
             created_date: now,
             sort_date: now,
             media_metadata: None,
-            thumbnail_ready: false,
+            thumbnail_state: ThumbnailState::None,
             trash: false,
-            ttl: None,
             trashed_date: None,
         }
     }
@@ -83,9 +115,8 @@ impl Item {
             created_date: now,
             sort_date: now,
             media_metadata: None,
-            thumbnail_ready: false,
+            thumbnail_state: ThumbnailState::None,
             trash: false,
-            ttl: None,
             trashed_date: None,
         }
     }
@@ -145,6 +176,53 @@ impl ItemKind {
             _ => None,
         }
     }
+}
+
+/// MIME types the service accepts verbatim. Exact match only — a prefix match
+/// would let `image/pngx` slip through. Keep in step with `MediaType`.
+pub const ALLOWED_CONTENT_TYPES: &[&str] = &[
+    "image/jpeg",
+    "image/png",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+    "image/tiff",
+    "image/heic",
+    "image/heif",
+    "video/mp4",
+    "video/quicktime",
+    "video/webm",
+    "video/x-msvideo",
+    "video/x-matroska",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/x-m4a",
+    "audio/aac",
+    "audio/flac",
+    "audio/ogg",
+    "audio/wav",
+    "audio/x-wav",
+    "application/pdf",
+];
+
+/// Unrecognised types are stored as this, so a client-declared `text/html` can
+/// never be served inline (REQ-SEC1, ADR-H6).
+pub const FALLBACK_CONTENT_TYPE: &str = "application/octet-stream";
+
+/// Allowlist match, returning the canonical (lowercase) allowlist spelling, so
+/// `image/PNG; charset=utf-8` becomes `image/png`. No prefix matching — `image/pngx`
+/// must not match `image/png`. One allocation: the lookup borrows.
+#[must_use]
+pub fn normalize_content_type(input: &str) -> String {
+    let (mime, _parameters) = input.split_once(';').unwrap_or((input, ""));
+
+    ALLOWED_CONTENT_TYPES
+        .iter()
+        .find(|allowed| allowed.eq_ignore_ascii_case(mime.trim()))
+        .map_or_else(
+            || FALLBACK_CONTENT_TYPE.to_owned(),
+            |allowed| (*allowed).to_owned(),
+        )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn test_new_file_defaults_thumbnail_ready_false_and_not_trashed() {
+    fn test_new_file_defaults_thumbnail_none_and_not_trashed() {
         let file = Item::new_file(
             "i1".into(),
             "f1".into(),
@@ -258,15 +336,31 @@ mod tests {
         );
 
         assert!(!file.is_folder());
-        assert!(!file.thumbnail_ready);
+        assert_eq!(file.thumbnail_state, ThumbnailState::None);
         assert!(!file.trash);
-        assert_eq!(file.ttl, None);
         assert_eq!(file.trashed_date, None);
         assert_eq!(file.media_metadata, None);
         assert_eq!(file.media_type, MediaType::Image);
         assert_eq!(file.sort_date, file.created_date);
         assert_eq!(file.kind.type_rank(), "1");
         assert_eq!(file.s3_key(), format!("{OWNER}/i1"));
+    }
+
+    #[test]
+    fn test_thumbnail_state_roundtrip_and_parse() {
+        for state in [
+            ThumbnailState::Pending,
+            ThumbnailState::Ready,
+            ThumbnailState::None,
+        ] {
+            assert_eq!(ThumbnailState::parse(state.as_str()), state);
+            assert_eq!(
+                serde_json::to_string(&state).unwrap(),
+                format!("\"{}\"", state.as_str())
+            );
+        }
+        assert_eq!(ThumbnailState::parse("BOGUS"), ThumbnailState::None);
+        assert_eq!(ThumbnailState::parse(""), ThumbnailState::None);
     }
 
     #[test]
@@ -336,6 +430,67 @@ mod tests {
             assert_eq!(ItemKind::parse(kind.as_str()), Some(kind));
         }
         assert_eq!(ItemKind::parse("SYMLINK"), None);
+    }
+
+    #[test]
+    fn test_normalize_content_type_allows_known_types() {
+        for mime in [
+            "image/jpeg",
+            "image/png",
+            "image/gif",
+            "image/webp",
+            "video/mp4",
+            "video/quicktime",
+            "audio/mpeg",
+            "audio/flac",
+            "audio/ogg",
+            "audio/wav",
+            "audio/x-wav",
+            "application/pdf",
+        ] {
+            assert_eq!(normalize_content_type(mime), mime, "{mime}");
+        }
+
+        assert_eq!(normalize_content_type("image/PNG"), "image/png");
+        assert_eq!(
+            normalize_content_type("image/png; charset=utf-8"),
+            "image/png"
+        );
+        assert_eq!(normalize_content_type("  audio/MPEG  "), "audio/mpeg");
+    }
+
+    #[test]
+    fn test_normalize_content_type_blocks_everything_else() {
+        // Stored XSS surface: an inline HTML upload must never reach S3 typed.
+        for hostile in [
+            "text/html",
+            "text/html; charset=utf-8",
+            "application/javascript",
+            "image/svg+xml",
+            "image/pngx",
+            "image/",
+            "",
+            "   ",
+            "application/octet-stream",
+        ] {
+            assert_eq!(
+                normalize_content_type(hostile),
+                FALLBACK_CONTENT_TYPE,
+                "{hostile:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_every_allowed_mime_classifies_without_falling_back_to_extension() {
+        // The allowlist and MediaType must not drift apart.
+        for mime in ALLOWED_CONTENT_TYPES {
+            assert_ne!(
+                MediaType::from_content_type(mime, None),
+                MediaType::Unknown,
+                "{mime} is allowed but unclassified"
+            );
+        }
     }
 
     #[test]

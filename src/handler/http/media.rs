@@ -54,8 +54,8 @@ pub fn timeline_docs(op: TransformOperation) -> TransformOperation {
             Ordering uses the EXIF capture date (`DateTimeOriginal`) when present \
             and the upload date otherwise. Only media items carry index keys, so \
             this is one sparse-index query per page — no materialisation.\n\n\
-            Each item carries signed `thumbnail_url` and `file_url` values so the \
-            grid renders from a single response.",
+            Each item carries signed `thumbnail_url`, `file_url`, and `download_url` \
+            values so the grid renders from a single response.",
         )
         .summary("Media timeline")
         .tag("Storage")
@@ -91,7 +91,7 @@ mod tests {
             10,
         );
         item.sort_date = sort_date;
-        item.thumbnail_ready = true;
+        item.thumbnail_state = crate::service::models::ThumbnailState::Ready;
         item
     }
 

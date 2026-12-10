@@ -108,8 +108,9 @@ pub fn browse_root_docs(op: TransformOperation) -> TransformOperation {
     protected(op)
         .description(
             "List the library root: subfolders first, then files.\n\n\
-            Every file carries an already-signed `file_url` and, once generated, \
-            a signed `thumbnail_url`, so a page renders with no follow-up calls. \
+            Every file carries an already-signed `file_url` and `download_url` and, \
+            once generated (`thumbnail_state: \"READY\"`), a signed `thumbnail_url`, \
+            so a page renders with no follow-up calls. \
             Paginate with the opaque `next_cursor`.\n\n\
             `limit` defaults to 50 and is clamped to 100.\n\n\
             The response also carries the folder summary: `child_count` (exact,\n\
@@ -134,8 +135,8 @@ pub fn detail_docs(op: TransformOperation) -> TransformOperation {
     protected(op)
         .description(
             "Full metadata for one file or folder, including `media_metadata` \
-            (image dimensions/EXIF/GPS, audio duration/tags, PDF page count/author) \
-            and a signed `file_url`.\n\n\
+            (image dimensions/EXIF/GPS, audio duration/tags, PDF page count/author), \
+            `thumbnail_state`, and signed `file_url` + `download_url`.\n\n\
             Browse omits `media_metadata` to keep page payloads lean; this is the \
             detail/info panel.",
         )

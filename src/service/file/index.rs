@@ -4,8 +4,8 @@ use crate::config::{METADATA_HEAD_BYTES, PDF_METADATA_MAX_BYTES};
 use crate::error::StorageError;
 use crate::repository::{DynamoDbRepositoryTrait, S3RepositoryTrait};
 use crate::service::metadata::MetadataServiceTrait;
-use crate::service::models::Item;
 use crate::service::models::THUMBNAIL_SUFFIX;
+use crate::service::models::{Item, MediaType, ThumbnailState};
 use crate::utils::uuid::is_valid_uuid;
 
 /// Why an S3 event could not be indexed — each maps to a DLQ-visible failure.
@@ -175,19 +175,29 @@ pub async fn index_uploaded_object(
     item.created_date = crate::utils::time::now_as_unix_millis();
     item.sort_date = item.created_date;
 
-    // Images/audio need only the leading bytes; a PDF's page count/author live in
-    // the trailer/xref at the end, so read the whole object (bounded by the cap).
-    let metadata_read = if item.content_type.eq_ignore_ascii_case("application/pdf") {
-        PDF_METADATA_MAX_BYTES
-    } else {
-        METADATA_HEAD_BYTES
-    };
+    // Only images keep their metadata in the head. A PDF's page count/author live
+    // in the trailer, and tail-indexed audio tags (ID3v1, some M4A) sit past the
+    // head, so both are read whole — bounded by the same cap (REQ-MD1).
+    let metadata_read =
+        if item.media_type == MediaType::Document || item.media_type == MediaType::Audio {
+            PDF_METADATA_MAX_BYTES
+        } else {
+            METADATA_HEAD_BYTES
+        };
 
     match s3.fetch_head_bytes(bucket, key, metadata_read).await {
         Ok(bytes) => metadata.extract_metadata(&bytes, &mut item).await,
         // Extraction is best-effort: the item is still indexed (REQ-Metadata).
         Err(e) => tracing::warn!(item = %item.item_id, error = %e, "Metadata read failed"),
     }
+
+    // Terminal NONE for non-images keeps clients from waiting on a derivative
+    // that will never exist; images start PENDING until the worker decides.
+    item.thumbnail_state = if item.media_type == MediaType::Image {
+        ThumbnailState::Pending
+    } else {
+        ThumbnailState::None
+    };
 
     ddb.put_item(&item).await?;
     ddb.delete_intent(&item_id).await?;
@@ -295,6 +305,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_index_marks_images_pending_and_non_images_none() {
+        let image = index_uploaded_object(
+            &MockDynamoDbRepository::new()
+                .with_get_intent_response(Ok(Some(intent(&format!("ROOT#{OWNER}")))))
+                .with_get_item_response(Ok(None)),
+            &MockS3Repository::new()
+                .with_head_object_response(Ok(head()))
+                .with_fetch_head_bytes_response(Ok(vec![])),
+            &MockMetadataService::new(),
+            "bucket",
+            &key(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(image.thumbnail_state, ThumbnailState::Pending);
+
+        let document = index_uploaded_object(
+            &MockDynamoDbRepository::new()
+                .with_get_intent_response(Ok(Some(Intent::new(
+                    ITEM.into(),
+                    OWNER.into(),
+                    format!("ROOT#{OWNER}"),
+                    "doc.pdf".into(),
+                    "application/pdf".into(),
+                ))))
+                .with_get_item_response(Ok(None)),
+            &MockS3Repository::new()
+                .with_head_object_response(Ok(HeadObjectOutput::builder()
+                    .content_type("application/pdf")
+                    .content_length(2048)
+                    .build()))
+                .with_fetch_head_bytes_response(Ok(vec![])),
+            &MockMetadataService::new(),
+            "bucket",
+            &key(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(document.thumbnail_state, ThumbnailState::None);
+    }
+
+    #[tokio::test]
     async fn test_index_reads_whole_pdf_not_just_head() {
         let ddb = MockDynamoDbRepository::new()
             .with_get_intent_response(Ok(Some(intent(&format!("ROOT#{OWNER}")))))
@@ -314,6 +366,35 @@ mod tests {
             s3.fetch_head_bytes_calls()[0].2,
             PDF_METADATA_MAX_BYTES,
             "PDFs are read whole so the trailer/xref is reachable"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_index_reads_audio_whole_object_for_tail_indexed_tags() {
+        let ddb = MockDynamoDbRepository::new()
+            .with_get_intent_response(Ok(Some(Intent::new(
+                ITEM.into(),
+                OWNER.into(),
+                format!("ROOT#{OWNER}"),
+                "song.mp3".into(),
+                "audio/mpeg".into(),
+            ))))
+            .with_get_item_response(Ok(None));
+        let s3 = MockS3Repository::new()
+            .with_head_object_response(Ok(HeadObjectOutput::builder()
+                .content_type("audio/mpeg")
+                .content_length(3 * 1024 * 1024)
+                .build()))
+            .with_fetch_head_bytes_response(Ok(vec![]));
+
+        index_uploaded_object(&ddb, &s3, &MockMetadataService::new(), "bucket", &key())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            s3.fetch_head_bytes_calls()[0].2,
+            PDF_METADATA_MAX_BYTES,
+            "ID3v1/MP4 atoms can live past the head, so audio is read whole"
         );
     }
 

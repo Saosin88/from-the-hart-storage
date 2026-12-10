@@ -13,7 +13,7 @@ pub const PRESIGNED_PUT_TTL_SECS: u64 = 900;
 pub const MAX_SINGLE_PUT_BYTES: i64 = 5 * 1024 * 1024 * 1024;
 /// Upload intents per request.
 pub const MAX_UPLOAD_BATCH: usize = 50;
-/// Soft-delete retention before TTL purge.
+/// Soft-delete retention before the sweeper purges the bytes.
 pub const TRASH_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// Default page size for browse/timeline/trash.
 pub const DEFAULT_PAGE_SIZE: i32 = 50;
@@ -73,6 +73,9 @@ pub struct AppConfig {
     pub cloudfront: Option<CloudFront>,
     /// Thumbnail job queue (SQS worker only).
     pub thumbnail_queue_url: Option<String>,
+    /// Expired-trash sweeper kill switch; off unless explicitly enabled.
+    #[serde(default)]
+    pub sweeper_enabled: bool,
 }
 
 impl AppConfig {
@@ -121,6 +124,9 @@ impl AppConfig {
 
         let thumbnail_queue_url = lookup("APP_THUMBNAIL_QUEUE_URL");
 
+        let sweeper_enabled = lookup("SWEEPER_ENABLED")
+            .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1");
+
         Ok(AppConfig {
             environment,
             server,
@@ -129,6 +135,7 @@ impl AppConfig {
             s3,
             cloudfront,
             thumbnail_queue_url,
+            sweeper_enabled,
         })
     }
 }

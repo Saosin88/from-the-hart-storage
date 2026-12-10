@@ -55,13 +55,34 @@ No `mod.rs` files anywhere — 2018 edition convention (`foo.rs` + `foo/` direct
 
 The SQS worker's process of enriching an ITEM with content-derived metadata. Handles images (`imagesize` + `kamadak-exif`), audio (`lofty`), and PDFs (`lopdf`). Video metadata and poster frames are a follow-up milestone (`ffmpeg`) and are deliberately absent. Extraction failure is non-fatal — the ITEM is still indexed.
 
-Gated by the `sqs` feature flag along with thumbnails (`image` crate).
+Gated by the `sqs` feature flag along with thumbnails (`image` + `webp` crates).
+
+### Thumbnail pipeline
+
+Images index as `thumbnail_state = PENDING`; the worker downscales to 512 px and encodes WebP
+(lossy q80 opaque, lossless when the source has alpha), then sets `READY`. Every deterministic
+skip — non-image, ≤ 512 px on both edges (from `media_metadata`, no S3 read), over 50 MB, a
+derivative that would not be smaller than the source, undecodable/timed-out — writes the terminal
+`NONE` with its reason logged. `thumbnail_url` is emitted only when `READY`.
+
+### Trash and the sweeper
+
+Trashing is soft (`trash` + `trashed_date`, folder must be empty → 409). One hourly EventBridge
+cron → maintenance SQS → this worker scans `trash-index` for `GSI4SK < now - 30 days` and purges
+each item through the same primitive as hard/bulk delete. `SWEEPER_ENABLED` gates it (injected via
+`AppState`, not read from the environment in handlers). DynamoDB TTL is enabled for `INTENT`
+expiry only; trashed ITEMs carry no `ttl`.
 
 ## Conventions
 
 - **`required-features`** on every `[[bin]]` in Cargo.toml — prevents building without needed features.
 - **Domain types:** See [CONTEXT.md](./CONTEXT.md) for **ITEM**, **item_id**, **GRANT**, **INTENT**, **MediaType**, **MediaMetadata**, **Signed URL**.
 - **`kind` enum, not `is_folder: bool`** — impossible to hold inconsistent state; the wire exposes `kind` as `"FILE" | "FOLDER"`.
+- **`thumbnail_state` enum, not `thumbnail_ready: bool`** — `PENDING`/`READY`/`NONE`; `NONE` is terminal, which a boolean cannot express.
+- **One delete primitive** — `service::file::delete::{purge_item_unchecked, purge_trashed_item}` delete bytes (object + `_thumb`) then the row. Hard delete, bulk delete, the sweeper, and `POST /trash/purge` all go through it; never call `delete_object`/`delete_item` directly for a purge.
+- **Trash deletes the row conditionally** (`trash = true`) so a concurrently restored item survives; the sweeper and purge endpoint therefore delete row-first, unlike the live-item path (S3-first).
+- **Client MIME never reaches S3 unvalidated** — `normalize_content_type` (exact-match allowlist, `application/octet-stream` fallback) binds the value into the presigned PUT.
+- **`download_url` is derived, never re-signed** — sign once, append `response-content-disposition`; folders omit it.
 - **Dependency injection** — `start_time`, `cloudfront_domain`, and `timezone` are injected via `AppState` or function params, never read from global `OnceLock`.
 - **`AppState`** holds all runtime dependencies as `Arc<dyn Trait>` with feature-gated `Option` fields. The `new()` constructor is called in each entry point (`main.rs`, `bootstrap_http.rs`, `bootstrap_sqs.rs`).
 - **Handler flattening** — handlers live directly under `handler/http/`, not nested under `handler/http/storage/`.
@@ -74,7 +95,7 @@ Gated by the `sqs` feature flag along with thumbnails (`image` crate).
 - **`RUST_LOG`** via `EnvFilter::try_from_default_env()` — never manually check the env var.
 - **Mock `VecDeque` pattern** — mocks queue responses with `pop_front()`. Strict mode panics on exhaustion (catches unconfigured calls). See `repository/mock.rs`.
 - **No `Arc<str>`** in models — use `String`. Simpler, and the sharing isn't worth it at this scale.
-- **Terraform** — use inline `hash_key`/`range_key` on `global_secondary_index` blocks. AWS provider 6.20.0 *marks* these deprecated ("Use `key_schema` instead") but does **not** yet support `key_schema` blocks there, so inline is the only working syntax — the deprecation is premature; upgrade the provider to clear the warnings.
+- **Terraform** — use `key_schema` blocks on `global_secondary_index` (provider 6.75.0+; 6.20.0 rejected them). The table's own `hash_key`/`range_key` stay inline — the provider has no table-level `key_schema` block.
 - Lint rules, edition, formatting, and `#[must_use]` are enforced by `Cargo.toml` and `rust-toolchain.toml` — see those files for the authoritative config.
 
 ### Identity-keyed storage

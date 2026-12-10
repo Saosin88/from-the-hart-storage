@@ -4,11 +4,51 @@ resource "aws_s3_bucket" "storage" {
   tags          = var.tags
 }
 
+# Suspended, not removed: AWS cannot revert a bucket to unversioned, and object
+# keys are immutable UUIDs so version history buys nothing but cost (ADR-H9).
 resource "aws_s3_bucket_versioning" "storage" {
   bucket = aws_s3_bucket.storage.id
   versioning_configuration {
-    status = "Enabled"
+    status = "Suspended"
   }
+}
+
+resource "aws_s3_bucket_lifecycle_configuration" "storage" {
+  bucket = aws_s3_bucket.storage.id
+
+  # Large originals are cold after a month; the 128 KB filter keeps thumbnails
+  # and small images in Standard, where IA's 128 KB minimum bill would cost more.
+  rule {
+    id     = "transition-large-objects-to-ia"
+    status = "Enabled"
+
+    filter {
+      object_size_greater_than = 131072
+    }
+
+    transition {
+      days          = 30
+      storage_class = "STANDARD_IA"
+    }
+  }
+
+  # Purge history left over from before versioning was suspended.
+  rule {
+    id     = "expire-version-history"
+    status = "Enabled"
+
+    filter {}
+
+    noncurrent_version_expiration {
+      noncurrent_days = 1
+    }
+
+    expiration {
+      expired_object_delete_marker = true
+    }
+  }
+
+  depends_on = [aws_s3_bucket_versioning.storage]
 }
 
 resource "aws_s3_bucket_server_side_encryption_configuration" "storage" {
@@ -98,6 +138,19 @@ resource "aws_cloudfront_key_group" "storage" {
   name    = "${replace(var.domain_name, ".", "-")}-key-group"
 }
 
+# `nosniff` closes the MIME-sniffing half of the stored-XSS surface; the upload
+# allowlist closes the other half (ADR-H6).
+resource "aws_cloudfront_response_headers_policy" "storage" {
+  name    = "${replace(var.domain_name, ".", "-")}-Security-Headers"
+  comment = "nosniff for every signed private object"
+
+  security_headers_config {
+    content_type_options {
+      override = true
+    }
+  }
+}
+
 resource "aws_cloudfront_cache_policy" "signed_urls" {
   name    = "${replace(var.domain_name, ".", "-")}-Signed-URL-Cache-Policy"
   comment = "Cache policy for signed URLs, ignoring signature query strings"
@@ -143,6 +196,8 @@ resource "aws_cloudfront_distribution" "storage" {
     cached_methods         = ["GET", "HEAD"]
     compress               = true
     cache_policy_id        = aws_cloudfront_cache_policy.signed_urls.id
+
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.storage.id
 
     trusted_key_groups = [aws_cloudfront_key_group.storage.id]
   }

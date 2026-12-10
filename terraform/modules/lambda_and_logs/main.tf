@@ -60,3 +60,21 @@ resource "aws_lambda_event_source_mapping" "secondary" {
     maximum_concurrency = var.secondary_event_source_max_concurrency
   }
 }
+
+# One sweep per cron tick: batch 1 and concurrency 1 keep two sweeps from
+# interleaving over the same trash page.
+resource "aws_lambda_event_source_mapping" "tertiary" {
+  count = var.tertiary_event_source_enabled ? 1 : 0
+
+  event_source_arn = var.tertiary_event_source_arn
+  function_name    = aws_lambda_function.this.arn
+
+  batch_size                         = var.tertiary_event_source_batch_size
+  maximum_batching_window_in_seconds = var.tertiary_event_source_batching_window
+
+  function_response_types = ["ReportBatchItemFailures"]
+
+  scaling_config {
+    maximum_concurrency = var.tertiary_event_source_max_concurrency
+  }
+}

@@ -53,6 +53,10 @@ pub fn configure_routes(state: AppState) -> Router {
             routing::get_with(trash::list_trash, trash::list_trash_docs),
         )
         .api_route(
+            "/{owner_id}/trash/purge",
+            routing::post_with(trash::purge_trash, trash::purge_trash_docs),
+        )
+        .api_route(
             "/{owner_id}/{item_id}",
             routing::get_with(list::detail, list::detail_docs)
                 .patch_with(item::update, item::update_docs)
@@ -248,6 +252,10 @@ mod tests {
                 .post(&format!("/storage/{IDENTITY}/{ITEM}/trash"))
                 .add_header(AUTH_HEADER, &viewer)
                 .await,
+            server
+                .post(&format!("/storage/{IDENTITY}/trash/purge"))
+                .add_header(AUTH_HEADER, &viewer)
+                .await,
         ];
 
         for (index, response) in responses.into_iter().enumerate() {
@@ -338,6 +346,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_purge_endpoint_returns_counts_and_never_fails_on_one_item() {
+        let repo = MockDynamoDbRepository::new()
+            .with_query_trash_response(Ok((
+                vec![
+                    crate::service::models::Item {
+                        trash: true,
+                        ..crate::service::models::Item::new_file(
+                            ITEM.into(),
+                            format!("ROOT#{IDENTITY}"),
+                            "old.jpg".into(),
+                            IDENTITY.into(),
+                            "image/jpeg".into(),
+                            10,
+                        )
+                    },
+                    crate::service::models::Item {
+                        trash: true,
+                        ..crate::service::models::Item::new_file(
+                            "0190b0a0-0000-7000-8000-000000000001".into(),
+                            format!("ROOT#{IDENTITY}"),
+                            "old2.jpg".into(),
+                            IDENTITY.into(),
+                            "image/jpeg".into(),
+                            10,
+                        )
+                    },
+                ],
+                None,
+            )))
+            .with_delete_item_if_trashed_response(Ok(true))
+            .with_delete_item_if_trashed_response(Err(crate::error::StorageError::DynamoDb {
+                context: "boom".into(),
+                source: None,
+            }));
+        let server = TestServer::new(configure_routes(build_state(repo)));
+
+        let response = server
+            .post(&format!("/storage/{IDENTITY}/trash/purge"))
+            .add_header(AUTH_HEADER, &entitled_bearer())
+            .await;
+
+        assert_eq!(response.status_code(), StatusCode::OK);
+        let body: serde_json::Value = response.json();
+        assert_eq!(body["data"]["deleted"], 1);
+        assert_eq!(body["data"]["failed"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            body["data"]["failed"][0]["item_id"],
+            "0190b0a0-0000-7000-8000-000000000001"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_purge_endpoint_is_idempotent_on_empty_trash() {
+        let repo = MockDynamoDbRepository::new().with_query_trash_response(Ok((vec![], None)));
+        let server = TestServer::new(configure_routes(build_state(repo)));
+
+        let response = server
+            .post(&format!("/storage/{IDENTITY}/trash/purge"))
+            .add_header(AUTH_HEADER, &entitled_bearer())
+            .await;
+
+        assert_eq!(response.status_code(), StatusCode::OK);
+        let body: serde_json::Value = response.json();
+        assert_eq!(body["data"]["deleted"], 0);
+        assert!(body["data"]["failed"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn test_missing_item_detail_is_not_found() {
         let repo = MockDynamoDbRepository::new().with_get_item_response(Ok(None));
         let server = TestServer::new(configure_routes(build_state(repo)));
@@ -368,6 +444,7 @@ mod tests {
             "/storage/{owner_id}",
             "/storage/{owner_id}/media",
             "/storage/{owner_id}/trash",
+            "/storage/{owner_id}/trash/purge",
             "/storage/{owner_id}/{item_id}",
         ] {
             assert!(paths.contains_key(path), "OpenAPI must document {path}");

@@ -2,7 +2,9 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use std::collections::HashMap;
 
 use crate::error::StorageError;
-use crate::service::models::{Grant, Intent, Item, ItemKind, MediaType, Permission, ScopeType};
+use crate::service::models::{
+    Grant, Intent, Item, ItemKind, MediaType, Permission, ScopeType, ThumbnailState,
+};
 
 /// Largest 13-digit millisecond value — the anchor for inverted date sort keys.
 const MAX_SORT_MS: i64 = 9_999_999_999_999;
@@ -67,6 +69,14 @@ pub fn trash_gsi_sk(item: &Item) -> String {
     )
 }
 
+/// Exclusive upper bound for the expired-trash scan, encoded in the same
+/// zero-padded shape as `trash_gsi_sk`. The trailing `#` sorts after any
+/// `{cutoff_ms}#{item_id}`, so an item trashed exactly at the cutoff is excluded.
+#[must_use]
+pub fn trash_expiry_cutoff(cutoff_ms: i64) -> String {
+    format!("{cutoff_ms:013}#")
+}
+
 #[must_use]
 pub fn grant_gsi_sk(grant: &Grant) -> String {
     format!(
@@ -96,8 +106,8 @@ pub fn item_to_dynamo_item(item: &Item) -> HashMap<String, AttributeValue> {
     attrs.insert("created_date".to_string(), n(item.created_date));
     attrs.insert("sort_date".to_string(), n(item.sort_date));
     attrs.insert(
-        "thumbnail_ready".to_string(),
-        AttributeValue::Bool(item.thumbnail_ready),
+        "thumbnail_state".to_string(),
+        s(item.thumbnail_state.as_str().to_string()),
     );
     attrs.insert("trash".to_string(), AttributeValue::Bool(item.trash));
 
@@ -108,9 +118,6 @@ pub fn item_to_dynamo_item(item: &Item) -> HashMap<String, AttributeValue> {
             }
             Err(e) => tracing::warn!(error = %e, "Failed to serialize media metadata"),
         }
-    }
-    if let Some(ttl) = item.ttl {
-        attrs.insert("ttl".to_string(), n(ttl));
     }
     if let Some(trashed_date) = item.trashed_date {
         attrs.insert("trashed_date".to_string(), n(trashed_date));
@@ -202,9 +209,9 @@ pub fn dynamo_item_to_item(attrs: &HashMap<String, AttributeValue>) -> Result<It
         created_date,
         sort_date: optional_i64(attrs, "sort_date").unwrap_or(created_date),
         media_metadata,
-        thumbnail_ready: optional_bool(attrs, "thumbnail_ready").unwrap_or(false),
+        thumbnail_state: optional_str(attrs, "thumbnail_state")
+            .map_or(ThumbnailState::None, |state| ThumbnailState::parse(&state)),
         trash: optional_bool(attrs, "trash").unwrap_or(false),
-        ttl: optional_i64(attrs, "ttl"),
         trashed_date: optional_i64(attrs, "trashed_date"),
     })
 }
@@ -395,7 +402,7 @@ mod tests {
     fn test_file_item_roundtrip_preserves_metadata() {
         let mut item = file_item("image/jpeg", "cat.jpg");
         item.media_metadata = Some(MetadataFixture::image());
-        item.thumbnail_ready = true;
+        item.thumbnail_state = ThumbnailState::Ready;
         item.sort_date = 1_600_000_000_000;
 
         let attrs = item_to_dynamo_item(&item);
@@ -495,7 +502,6 @@ mod tests {
     fn test_trashed_item_drops_children_and_media_keys() {
         let trashed = Item {
             trash: true,
-            ttl: Some(1_800_000_000_000),
             trashed_date: Some(1_700_000_000_000),
             ..file_item("image/png", "x.png")
         };
@@ -510,11 +516,64 @@ mod tests {
     }
 
     #[test]
+    fn test_trashed_item_carries_no_ttl() {
+        let trashed = Item {
+            trash: true,
+            trashed_date: Some(1_700_000_000_000),
+            ..file_item("image/png", "x.png")
+        };
+
+        let attrs = item_to_dynamo_item(&trashed);
+
+        assert!(
+            !attrs.contains_key("ttl"),
+            "DynamoDB TTL owns INTENTs only; the sweeper owns trashed ITEMs"
+        );
+        assert_eq!(
+            dynamo_item_to_item(&attrs).unwrap().trashed_date,
+            Some(1_700_000_000_000)
+        );
+    }
+
+    #[test]
     fn test_live_item_has_no_trash_keys() {
         let attrs = item_to_dynamo_item(&file_item("image/png", "x.png"));
         assert!(!attrs.contains_key("GSI4PK"));
         assert!(!attrs.contains_key("ttl"));
         assert!(!attrs.contains_key("trashed_date"));
+    }
+
+    #[test]
+    fn test_thumbnail_state_roundtrips_through_dynamo() {
+        for state in [
+            ThumbnailState::Pending,
+            ThumbnailState::Ready,
+            ThumbnailState::None,
+        ] {
+            let mut item = file_item("image/png", "x.png");
+            item.thumbnail_state = state;
+
+            let attrs = item_to_dynamo_item(&item);
+            assert_eq!(attrs["thumbnail_state"].as_s().unwrap(), state.as_str());
+            assert_eq!(dynamo_item_to_item(&attrs).unwrap().thumbnail_state, state);
+        }
+    }
+
+    #[test]
+    fn test_absent_or_unknown_thumbnail_state_reads_as_none() {
+        let mut attrs = item_to_dynamo_item(&file_item("image/png", "x.png"));
+
+        attrs.remove("thumbnail_state");
+        assert_eq!(
+            dynamo_item_to_item(&attrs).unwrap().thumbnail_state,
+            ThumbnailState::None
+        );
+
+        attrs.insert("thumbnail_state".into(), s("BOGUS".into()));
+        assert_eq!(
+            dynamo_item_to_item(&attrs).unwrap().thumbnail_state,
+            ThumbnailState::None
+        );
     }
 
     #[test]
@@ -571,6 +630,36 @@ mod tests {
         assert_eq!(attrs["PK"].as_s().unwrap(), "INTENT#i1");
         assert!(attrs.contains_key("ttl"));
         assert_eq!(dynamo_item_to_intent(&attrs).unwrap(), intent);
+    }
+
+    #[test]
+    fn test_trash_expiry_cutoff_excludes_items_trashed_exactly_at_the_cutoff() {
+        let cutoff_ms = 1_700_000_000_000i64;
+        let cutoff = trash_expiry_cutoff(cutoff_ms);
+
+        let expired = Item {
+            trash: true,
+            trashed_date: Some(cutoff_ms - 1),
+            ..file_item("image/png", "x.png")
+        };
+        let boundary = Item {
+            trash: true,
+            trashed_date: Some(cutoff_ms),
+            ..file_item("image/png", "x.png")
+        };
+        let recent = Item {
+            trash: true,
+            trashed_date: Some(cutoff_ms + 1),
+            ..file_item("image/png", "x.png")
+        };
+
+        assert_eq!(cutoff, "1700000000000#");
+        assert!(trash_gsi_sk(&expired) < cutoff, "past the 30-day window");
+        assert!(
+            trash_gsi_sk(&boundary) >= cutoff,
+            "exactly at the cutoff is still inside the window"
+        );
+        assert!(trash_gsi_sk(&recent) >= cutoff);
     }
 
     #[test]

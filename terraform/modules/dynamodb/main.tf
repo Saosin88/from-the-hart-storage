@@ -2,6 +2,8 @@ resource "aws_dynamodb_table" "table" {
   name         = var.name
   billing_mode = "PAY_PER_REQUEST"
 
+  # Table-level `key_schema` does not exist in the AWS provider, so the primary
+  # key stays inline; GSIs use `key_schema` blocks (provider 6.75.0+).
   hash_key  = "PK"
   range_key = "SK"
 
@@ -50,51 +52,75 @@ resource "aws_dynamodb_table" "table" {
     type = "S"
   }
 
-  # NOTE: AWS provider 6.20.0 marks `hash_key`/`range_key` as deprecated
-  # ("Use key_schema instead") but does NOT yet support `key_schema` blocks in
-  # `global_secondary_index` ("Blocks of type key_schema are not expected here"),
-  # so inline `hash_key`/`range_key` is the only working syntax. The deprecation
-  # is premature — upgrade the provider to a version that actually supports GSI
-  # `key_schema` blocks to clear the warnings.
-
   # children-index — owner-agnostic browse (PARENT#{parent_id}).
   global_secondary_index {
-    name               = "children-index"
-    hash_key           = "GSI1PK"
-    range_key          = "GSI1SK"
+    name = "children-index"
+    key_schema {
+      attribute_name = "GSI1PK"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "GSI1SK"
+      key_type       = "RANGE"
+    }
     projection_type    = "INCLUDE"
     non_key_attributes = local.list_projection
   }
 
   # media-index — sparse, timeline of images/videos (OWNER#{owner_id}#MEDIA).
   global_secondary_index {
-    name               = "media-index"
-    hash_key           = "GSI2PK"
-    range_key          = "GSI2SK"
+    name = "media-index"
+    key_schema {
+      attribute_name = "GSI2PK"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "GSI2SK"
+      key_type       = "RANGE"
+    }
     projection_type    = "INCLUDE"
     non_key_attributes = local.list_projection
   }
 
   # shared-with-me-index — sparse, grants received (RECIPIENT#{recipient_id}).
   global_secondary_index {
-    name               = "shared-with-me-index"
-    hash_key           = "GSI3PK"
-    range_key          = "GSI3SK"
+    name = "shared-with-me-index"
+    key_schema {
+      attribute_name = "GSI3PK"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "GSI3SK"
+      key_type       = "RANGE"
+    }
     projection_type    = "INCLUDE"
     non_key_attributes = local.grant_projection
   }
 
   # trash-index — sparse, soft-deleted items (TRASH#{owner_id}).
   global_secondary_index {
-    name               = "trash-index"
-    hash_key           = "GSI4PK"
-    range_key          = "GSI4SK"
+    name = "trash-index"
+    key_schema {
+      attribute_name = "GSI4PK"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "GSI4SK"
+      key_type       = "RANGE"
+    }
     projection_type    = "INCLUDE"
     non_key_attributes = local.list_projection
   }
 
   point_in_time_recovery {
     enabled = true
+  }
+
+  # INTENT records carry `ttl` in epoch seconds and expire on their own; trashed
+  # ITEMs deliberately do not (the sweeper owns their bytes) — ADR-H10.
+  ttl {
+    attribute_name = "ttl"
+    enabled        = true
   }
 
   tags = var.tags
@@ -115,7 +141,7 @@ locals {
     "content_type",
     "created_date",
     "sort_date",
-    "thumbnail_ready",
+    "thumbnail_state",
     "trash",
   ]
 
