@@ -23,6 +23,10 @@ pub struct UploadIntentData {
     pub item_id: String,
     /// Presigned S3 `PUT` URL — the client uploads directly to S3.
     pub upload_url: String,
+    /// Normalised content type to send as the `Content-Type` header on the PUT.
+    /// The presigned URL is signed against this value; sending anything else
+    /// (e.g. the original `File.type`) fails with 403.
+    pub content_type: String,
     pub expires_at: i64,
 }
 

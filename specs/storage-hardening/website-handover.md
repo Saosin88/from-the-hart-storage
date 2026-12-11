@@ -39,6 +39,22 @@ Only an allowlist of image/video/audio/PDF MIME types is honoured; anything else
 as `application/octet-stream`. `image/PNG; charset=utf-8` → `image/png`.
 Sending `text/html` no longer produces an HTML-typed object.
 
+**The response now returns the normalised type, and the PUT must use it.** The presigned
+`upload_url` is signed against the normalised `content_type`, so sending the original
+`File.type` for a non-allowlisted file (`.txt`, `.svg`, `.zip`, `.json`, …) fails with 403.
+Use the value from the response verbatim:
+
+```ts
+const upload = intent.data.uploads[i];
+await fetch(upload.upload_url, {
+  method: "PUT",
+  headers: { "Content-Type": upload.content_type },
+  body: bytes,
+});
+```
+
+Do **not** send `entry.content_type` (the browser's `File.type`).
+
 ## Additions
 
 ### `download_url` on `ItemSummary` and `ItemDetail`

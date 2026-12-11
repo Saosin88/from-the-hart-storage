@@ -106,11 +106,12 @@ pub async fn create_uploads(
             acting_identity.clone(),
             parent_id,
             file.name.clone(),
-            content_type,
+            content_type.clone(),
         ));
         uploads.push(UploadIntentData {
             item_id,
             upload_url,
+            content_type,
             expires_at,
         });
     }
@@ -145,7 +146,9 @@ pub fn create_uploads_docs(op: TransformOperation) -> TransformOperation {
             follow-up milestone). INTENT records expire after 24 h if never consumed.\n\n\
             `content_type` is validated against an allowlist (image/video/audio/PDF) \
             and normalised to `application/octet-stream` for anything else, so \
-            arbitrary MIME types never reach S3.",
+            arbitrary MIME types never reach S3. Each upload's response carries the \
+            normalised `content_type` — the client MUST send that exact value as the \
+            `Content-Type` header on the presigned PUT (it is signed against it).",
         )
         .summary("Create upload intents")
         .tag("Storage")
@@ -287,6 +290,29 @@ mod tests {
             s3.presign_put_calls()[0].2,
             crate::service::models::FALLBACK_CONTENT_TYPE,
             "the signed PUT condition must match the stored intent"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_upload_returns_the_normalised_content_type_for_the_put() {
+        let repo = MockDynamoDbRepository::new();
+        let s3 = MockS3Repository::new();
+        let mut request = request(None, 1024);
+        request.files[0].content_type = "text/html".to_string();
+
+        let response = create_uploads(
+            State(state(repo, s3)),
+            StorageUser(OWNER.to_string()),
+            Json(request),
+        )
+        .await
+        .unwrap();
+
+        let json = body(response).await;
+        assert_eq!(
+            json["data"]["uploads"][0]["content_type"].as_str().unwrap(),
+            crate::service::models::FALLBACK_CONTENT_TYPE,
+            "the response must tell the client which Content-Type the PUT was signed with"
         );
     }
 

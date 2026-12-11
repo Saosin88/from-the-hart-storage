@@ -175,7 +175,7 @@
                 "uploads"
               ]
             },
-            "description": "Validate the target folder, write an INTENT record, and return a presigned S3 `PUT` URL keyed `{owner_id}/{item_id}`. Single PUT covers files up to 5 GB (multipart is deferred).\n\nCapture `data.uploads[0].upload_url` into the `upload_url` variable, then PUT the bytes directly to S3 with the next request. The file becomes visible in browse/timeline once the S3 event is indexed (\u2264 5 s p95).\n\n`content_type` is validated against an allowlist (image/video/audio/PDF) and normalised to `application/octet-stream` for anything else.",
+            "description": "Validate the target folder, write an INTENT record, and return a presigned S3 `PUT` URL keyed `{owner_id}/{item_id}`. Single PUT covers files up to 5 GB (multipart is deferred).\n\nCapture `data.uploads[0].upload_url` into the `upload_url` variable, then PUT the bytes directly to S3 with the next request. The file becomes visible in browse/timeline once the S3 event is indexed (\u2264 5 s p95).\n\n`content_type` is validated against an allowlist (image/video/audio/PDF) and normalised to `application/octet-stream` for anything else. The response returns the normalised `content_type` per upload \u2014 capture it and send it as the PUT's `Content-Type` header.",
             "body": {
               "mode": "raw",
               "raw": "{\n    \"files\": [\n        {\n            \"parent_id\": \"{{folder_id}}\",\n            \"name\": \"IMG_0001.jpg\",\n            \"content_type\": \"image/jpeg\",\n            \"size\": 161713\n        }\n    ]\n}"
@@ -328,7 +328,7 @@
               ],
               "path": []
             },
-            "description": "Send the raw file bytes to the presigned S3 URL captured from the upload-intent response. This bypasses the gateway and CloudFront entirely.\n\nSet the body to `binary` in Postman and pick a local file. The `Content-Type` must match the intent. A 200 means S3 accepted the object; DynamoDB indexing happens asynchronously."
+            "description": "Send the raw file bytes to the presigned S3 URL captured from the upload-intent response. This bypasses the gateway and CloudFront entirely.\n\nSet the body to `binary` in Postman and pick a local file. Set `Content-Type` to the `content_type` returned by the intent response \u2014 not the original `File.type` (the presigned URL is signed against the normalised value, so a mismatch 403s). A 200 means S3 accepted the object; DynamoDB indexing happens asynchronously."
           },
           "event": [
             {
