@@ -77,7 +77,7 @@ module "sqs_worker" {
     APP_DYNAMODB_TABLE      = module.dynamodb.table_name
     APP_S3_BUCKET           = module.from_the_hart_storage.s3_bucket_name
     APP_THUMBNAIL_QUEUE_URL = module.thumbnail_queue.queue_url
-    SWEEPER_ENABLED         = "false" # flip after the first verified end-to-end sweep
+    SWEEPER_ENABLED         = "true"
   }
 
   event_source_enabled         = true
