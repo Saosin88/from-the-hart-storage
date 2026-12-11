@@ -14,8 +14,7 @@ pub const MAX_SINGLE_PUT_BYTES: i64 = 5 * 1024 * 1024 * 1024;
 /// Upload intents per request.
 pub const MAX_UPLOAD_BATCH: usize = 50;
 /// Soft-delete retention before the sweeper purges the bytes.
-// pub const TRASH_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
-pub const TRASH_RETENTION_MS: i64 = 60_000;
+pub const TRASH_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// Default page size for browse/timeline/trash.
 pub const DEFAULT_PAGE_SIZE: i32 = 50;
 pub const MAX_PAGE_SIZE: i32 = 100;
