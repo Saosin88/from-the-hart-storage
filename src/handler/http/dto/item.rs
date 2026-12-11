@@ -40,24 +40,42 @@ impl<'a> SigningContext<'a> {
             return None;
         }
 
-        let Ok(signed) =
-            self.signer
+        let file =
+            match self
+                .signer
                 .sign_resource(&item.owner_id, &item.item_id, false, self.ttl_secs)
-        else {
-            tracing::warn!(item = %item.item_id, "File signing failed");
-            return None;
-        };
+            {
+                Ok(signed) => signed,
+                Err(e) => {
+                    tracing::warn!(item = %item.item_id, error = %e, "File signing failed");
+                    return None;
+                }
+            };
 
+        // The disposition must be part of the signed resource — CloudFront
+        // rejects any query parameter the signature does not cover.
         let disposition = content_disposition(&item.name, &item.item_id);
-        let download = format!(
-            "{}&response-content-disposition={}",
-            signed.url,
+        let query = format!(
+            "response-content-disposition={}",
             urlencoding::encode(&disposition)
         );
+        let download = match self.signer.sign_resource_with_query(
+            &item.owner_id,
+            &item.item_id,
+            false,
+            self.ttl_secs,
+            &query,
+        ) {
+            Ok(signed) => signed,
+            Err(e) => {
+                tracing::warn!(item = %item.item_id, error = %e, "Download signing failed");
+                return None;
+            }
+        };
 
         Some(FileUrls {
-            file: signed.url,
-            download,
+            file: file.url,
+            download: download.url,
         })
     }
 
@@ -352,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn test_file_download_url_appends_a_sanitized_disposition() {
+    fn test_file_download_url_carries_a_sanitized_signed_disposition() {
         let signer = signer();
         let mut item = file(OWNER);
         item.name = "holiday photo.jpg".to_string();
@@ -360,39 +378,31 @@ mod tests {
         let summary = ItemSummary::from_item(&item, &SigningContext::owner(&signer));
         let detail = ItemDetail::from_item(&item, Some(&SigningContext::owner(&signer)));
 
-        // Each payload signs its own file URL; the download URL must reuse that
-        // exact signature (one sign per payload), whatever the expiry happened
-        // to be. Comparing across payloads would be racy at a second boundary.
-        for (file_url, download_url) in [
-            (
-                summary.file_url.as_deref().expect("summary file url"),
-                summary.download_url.as_deref().expect("summary download"),
-            ),
-            (
-                detail.file_url.as_deref().expect("detail file url"),
-                detail.download_url.as_deref().expect("detail download"),
-            ),
+        for download_url in [
+            summary.download_url.as_deref().expect("summary download"),
+            detail.download_url.as_deref().expect("detail download"),
         ] {
-            assert!(
-                download_url.starts_with(file_url),
-                "download must reuse the signed file URL: {download_url}"
-            );
+            // The disposition is signed into the resource, so it precedes the
+            // signature params: `.../i1?response-content-disposition=<enc>&Policy=…`.
+            let encoded = download_url
+                .split_once("?response-content-disposition=")
+                .expect("disposition param")
+                .1
+                .split_once('&')
+                .map(|(value, _)| value)
+                .expect("disposition ends at the Policy param");
 
             // Two layers: the query value is pct-encoded once, and the RFC 5987
             // ext-value inside it carries its own pct-encoded filename.
-            let param = download_url
-                .split_once("&response-content-disposition=")
-                .expect("disposition param")
-                .1;
             assert_eq!(
-                urlencoding::decode(param).unwrap().into_owned(),
+                urlencoding::decode(encoded).unwrap().into_owned(),
                 "attachment; filename*=UTF-8''holiday%20photo.jpg"
             );
         }
     }
 
     #[test]
-    fn test_download_url_is_one_signature_and_folder_omits_it() {
+    fn test_download_url_and_content_type_are_omitted_for_folders() {
         let signer = signer();
         let folder = Item::new_folder(
             "f1".into(),
@@ -428,15 +438,18 @@ mod tests {
 
         let summary = ItemSummary::from_item(&item, &SigningContext::owner(&signer));
 
-        let param = summary
+        let encoded = summary
             .download_url
             .as_deref()
             .unwrap()
-            .split_once("&response-content-disposition=")
+            .split_once("?response-content-disposition=")
             .expect("disposition param")
-            .1;
+            .1
+            .split_once('&')
+            .map(|(value, _)| value)
+            .expect("disposition ends at the Policy param");
         assert_eq!(
-            urlencoding::decode(param).unwrap().into_owned(),
+            urlencoding::decode(encoded).unwrap().into_owned(),
             "attachment; filename*=UTF-8''i1",
             "unusable names fall back to the item id"
         );

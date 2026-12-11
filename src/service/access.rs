@@ -97,17 +97,47 @@ impl CloudFrontSigner {
         thumbnail: bool,
         ttl_secs: i64,
     ) -> Result<SignedUrl, StorageError> {
+        self.sign(owner_id, item_id, thumbnail, ttl_secs, None)
+    }
+
+    /// Sign one object with a query string baked into the signed `Resource`.
+    /// CloudFront rejects any query parameter the signature does not cover, so a
+    /// download URL must sign its `response-content-disposition` into the
+    /// resource rather than append it after signing.
+    pub fn sign_resource_with_query(
+        &self,
+        owner_id: &str,
+        item_id: &str,
+        thumbnail: bool,
+        ttl_secs: i64,
+        query: &str,
+    ) -> Result<SignedUrl, StorageError> {
+        self.sign(owner_id, item_id, thumbnail, ttl_secs, Some(query))
+    }
+
+    fn sign(
+        &self,
+        owner_id: &str,
+        item_id: &str,
+        thumbnail: bool,
+        ttl_secs: i64,
+        query: Option<&str>,
+    ) -> Result<SignedUrl, StorageError> {
         let suffix = if thumbnail {
             crate::service::models::THUMBNAIL_SUFFIX
         } else {
             ""
         };
-        let resource = format!(
+        let base = format!(
             "https://{}{}/{}{suffix}",
             self.domain,
             Self::ensure_leading_slash(owner_id),
             item_id
         );
+        let resource = match query {
+            Some(query) => format!("{base}?{query}"),
+            None => base,
+        };
         let expires_at = (Utc::now() + Duration::seconds(ttl_secs)).timestamp();
 
         let policy = format!(
@@ -124,10 +154,12 @@ impl CloudFrontSigner {
             self.key_pair_id
         );
 
-        Ok(SignedUrl {
-            url: format!("{resource}?{query_params}"),
-            expires_at,
-        })
+        let url = match query {
+            Some(_) => format!("{resource}&{query_params}"),
+            None => format!("{resource}?{query_params}"),
+        };
+
+        Ok(SignedUrl { url, expires_at })
     }
 
     fn ensure_leading_slash(owner_id: &str) -> String {
@@ -206,6 +238,49 @@ r8su2oorFXPtUXJUxWtqNGVTVYxznN7rCe+SK5gdJKW7aSNjSEFT
         assert!(signed.url.contains("Policy="));
         assert!(signed.url.contains("Signature="));
         assert!(signed.url.contains("Key-Pair-Id=K1234567890ABC"));
+    }
+
+    #[test]
+    fn test_sign_resource_with_query_bakes_the_query_into_the_resource() {
+        let query = "response-content-disposition=attachment%3B%20filename%3D%22x.jpg%22";
+        let signed = signer()
+            .sign_resource_with_query(IDENTITY, ITEM, false, 900, query)
+            .unwrap();
+
+        // The signed resource is the object + query, with the signature params
+        // appended by `&` (never a second `?`).
+        assert!(
+            signed.url.starts_with(&format!(
+                "https://example.com/{IDENTITY}/{ITEM}?{query}&Policy="
+            )),
+            "{}",
+            signed.url
+        );
+        assert_eq!(signed.url.matches('?').count(), 1, "exactly one '?'");
+
+        // The policy's Resource must carry the query, so CloudFront's signature
+        // check accepts it (it rejects any param the signature doesn't cover).
+        let policy_b64 = signed
+            .url
+            .split_once("Policy=")
+            .unwrap()
+            .1
+            .split_once('&')
+            .unwrap()
+            .0;
+        let policy_json = STANDARD
+            .decode(
+                policy_b64
+                    .replace('-', "+")
+                    .replace('_', "=")
+                    .replace('~', "/"),
+            )
+            .unwrap();
+        let policy: serde_json::Value = serde_json::from_slice(&policy_json).unwrap();
+        assert_eq!(
+            policy["Statement"][0]["Resource"].as_str().unwrap(),
+            format!("https://example.com/{IDENTITY}/{ITEM}?{query}")
+        );
     }
 
     #[test]
