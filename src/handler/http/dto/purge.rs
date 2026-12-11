@@ -15,3 +15,11 @@ pub struct PurgeData {
     /// `true` when more trashed items remain; call again until it is `false`.
     pub truncated: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RestoreData {
+    pub restored: usize,
+    pub failed: Vec<PurgeFailureData>,
+    /// `true` when more trashed items remain; call again until it is `false`.
+    pub truncated: bool,
+}

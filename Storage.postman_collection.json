@@ -1158,6 +1158,34 @@
           "response": []
         },
         {
+          "name": "Restore Trash",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt_token}}",
+                "type": "text",
+                "description": "ID token from a Principal holding the 'storage' entitlement (sent to the API Gateway)."
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/storage/{{owner_id}}/trash/restore",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "storage",
+                "{{owner_id}}",
+                "trash",
+                "restore"
+              ]
+            },
+            "description": "Restore every trashed item for the acting identity, rejoining the browse/timeline indexes.\n\nAlways 200 with `{data:{restored, failed:[{item_id,error}], truncated}}` \u2014 per-item failures never fail the request. Idempotent; `truncated: true` means more trashed items remain \u2014 call again until `false`."
+          },
+          "response": []
+        },
+        {
           "name": "Delete Item (hard)",
           "request": {
             "method": "DELETE",
@@ -1265,6 +1293,106 @@
             "body": {
               "mode": "raw",
               "raw": "{\n    \"action\": \"delete\",\n    \"items\": [\"{{item_id}}\"]\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status code is 200\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "pm.test(\"Per-item results\", function () {",
+                  "    pm.expect(pm.response.json().data.results).to.be.an(\"array\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Bulk Trash",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt_token}}",
+                "type": "text",
+                "description": "ID token from a Principal holding the 'storage' entitlement (sent to the API Gateway)."
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/storage/bulk",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "storage",
+                "bulk"
+              ]
+            },
+            "description": "Trash up to 25 items per call; per-item results, idempotent on retry.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"action\": \"trash\",\n    \"items\": [\"{{item_id}}\"]\n}"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status code is 200\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "pm.test(\"Per-item results\", function () {",
+                  "    pm.expect(pm.response.json().data.results).to.be.an(\"array\");",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Bulk Restore",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{jwt_token}}",
+                "type": "text",
+                "description": "ID token from a Principal holding the 'storage' entitlement (sent to the API Gateway)."
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/storage/bulk",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "storage",
+                "bulk"
+              ]
+            },
+            "description": "Restore up to 25 trashed items per call; per-item results, idempotent on retry.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n    \"action\": \"restore\",\n    \"items\": [\"{{item_id}}\"]\n}"
             }
           },
           "event": [

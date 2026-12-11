@@ -2,7 +2,7 @@ use crate::{
     handler::http::{
         dto::{
             DataResponse, ItemDetail, ItemResponse, ItemSummary, PurgeData, PurgeFailureData,
-            SigningContext, TimelineData,
+            RestoreData, SigningContext, TimelineData,
         },
         entitlement::StorageUser,
         error::HttpError,
@@ -97,6 +97,32 @@ pub async fn purge_trash(
     Ok((StatusCode::OK, Json(DataResponse { data })).into_response())
 }
 
+/// `POST /storage/{owner_id}/trash/restore` — restore everything in the trash.
+pub async fn restore_trash(
+    State(state): State<AppState>,
+    StorageUser(acting_identity): StorageUser,
+    Path(OwnerParams { owner_id }): Path<OwnerParams>,
+) -> Result<Response, HttpError> {
+    verify_owner(&owner_id, &acting_identity)?;
+
+    let result = trash::restore_all(state.dynamo_db_repository.as_ref(), &owner_id).await?;
+
+    let data = RestoreData {
+        restored: result.restored,
+        failed: result
+            .failed
+            .into_iter()
+            .map(|failure| PurgeFailureData {
+                item_id: failure.item_id,
+                error: failure.error.to_string(),
+            })
+            .collect(),
+        truncated: result.truncated,
+    };
+
+    Ok((StatusCode::OK, Json(DataResponse { data })).into_response())
+}
+
 /// `GET /storage/{owner_id}/trash` — trashed items, newest first.
 pub async fn list_trash(
     State(state): State<AppState>,
@@ -164,6 +190,20 @@ pub fn purge_trash_docs(op: TransformOperation) -> TransformOperation {
             a bounded number of pages per call.",
         )
         .summary("Purge the trash")
+        .tag("Storage")
+}
+
+pub fn restore_trash_docs(op: TransformOperation) -> TransformOperation {
+    protected(op)
+        .description(
+            "Restore every trashed item for the acting identity, rejoining the \
+            browse/timeline indexes.\n\n\
+            Always returns 200 with `{restored, failed:[{item_id,error}], truncated}` — one \
+            item's failure never fails the request. Idempotent: an item purged \
+            mid-restore is skipped. `truncated: true` means more trashed items \
+            remain — call again until it is `false`.",
+        )
+        .summary("Restore the trash")
         .tag("Storage")
 }
 
@@ -294,5 +334,38 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(error.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_restore_trash_restores_all_and_reports_counts() {
+        let repo = MockDynamoDbRepository::new()
+            .with_query_trash_response(Ok((
+                vec![Item {
+                    trash: true,
+                    ..file()
+                }],
+                None,
+            )))
+            .with_get_item_response(Ok(Some(Item {
+                trash: true,
+                ..file()
+            })));
+
+        let response = restore_trash(
+            State(state(repo.clone())),
+            StorageUser(OWNER.to_string()),
+            Path(OwnerParams {
+                owner_id: OWNER.to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["data"]["restored"], 1);
+        assert!(!repo.set_trash_calls()[0].1, "restore clears the flag");
     }
 }

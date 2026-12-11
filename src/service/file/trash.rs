@@ -4,9 +4,9 @@ use crate::repository::{DynamoDbRepositoryTrait, S3RepositoryTrait};
 use crate::service::file::delete::purge_trashed_item;
 use crate::service::models::Item;
 
-/// Upper bound on pages per purge call so a huge trash cannot exhaust the HTTP
-/// worker's 10 s budget. The caller re-invokes while `truncated` is set.
-const PURGE_PAGE_BUDGET: usize = 3;
+/// Upper bound on pages per trash scan (purge/restore) so a huge trash cannot
+/// exhaust the HTTP worker's 10 s budget. The caller re-invokes while `truncated` is set.
+const TRASH_PAGE_BUDGET: usize = 3;
 
 fn load_for_mutation(
     item: Option<Item>,
@@ -65,9 +65,9 @@ pub async fn restore(
     repo.set_trash(&item, false).await
 }
 
-/// One item that could not be purged; the rest of the page still completes.
+/// One item that could not be processed; the rest of the page still completes.
 #[derive(Debug)]
-pub struct PurgeFailure {
+pub struct ItemFailure {
     pub item_id: String,
     pub error: StorageError,
 }
@@ -77,7 +77,7 @@ pub struct PurgeFailure {
 #[derive(Debug, Default)]
 pub struct PurgeResult {
     pub deleted: usize,
-    pub failed: Vec<PurgeFailure>,
+    pub failed: Vec<ItemFailure>,
     /// `true` when the budget was hit and more trashed items may remain.
     pub truncated: bool,
 }
@@ -92,7 +92,7 @@ pub async fn purge_all(
     let mut result = PurgeResult::default();
     let mut cursor: Option<String> = None;
 
-    for _ in 0..PURGE_PAGE_BUDGET {
+    for _ in 0..TRASH_PAGE_BUDGET {
         let (items, next_cursor) = repo.query_trash(owner_id, MAX_PAGE_SIZE, cursor).await?;
 
         for item in items {
@@ -102,7 +102,51 @@ pub async fn purge_all(
             match purge_trashed_item(repo, s3_repo, bucket, &item).await {
                 Ok(true) => result.deleted += 1,
                 Ok(false) => {}
-                Err(error) => result.failed.push(PurgeFailure {
+                Err(error) => result.failed.push(ItemFailure {
+                    item_id: item.item_id.clone(),
+                    error,
+                }),
+            }
+        }
+
+        match next_cursor {
+            Some(next) => cursor = Some(next),
+            None => return Ok(result),
+        }
+    }
+
+    result.truncated = true;
+    Ok(result)
+}
+
+/// Outcome of restoring every trashed item: successes plus per-item failures.
+#[derive(Debug, Default)]
+pub struct RestoreResult {
+    pub restored: usize,
+    pub failed: Vec<ItemFailure>,
+    /// `true` when the budget was hit and more trashed items may remain.
+    pub truncated: bool,
+}
+
+/// Restore every trashed item for `owner_id`, one page at a time. Idempotent:
+/// a live item is already restored, and one purged mid-restore is skipped.
+pub async fn restore_all(
+    repo: &(impl DynamoDbRepositoryTrait + ?Sized),
+    owner_id: &str,
+) -> Result<RestoreResult, StorageError> {
+    let mut result = RestoreResult::default();
+    let mut cursor: Option<String> = None;
+
+    for _ in 0..TRASH_PAGE_BUDGET {
+        let (items, next_cursor) = repo.query_trash(owner_id, MAX_PAGE_SIZE, cursor).await?;
+
+        for item in items {
+            if item.owner_id != owner_id || !item.trash {
+                continue;
+            }
+            match restore(repo, owner_id, &item.item_id).await {
+                Ok(_) => result.restored += 1,
+                Err(error) => result.failed.push(ItemFailure {
                     item_id: item.item_id.clone(),
                     error,
                 }),
@@ -440,5 +484,58 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(cursor, None);
         assert_eq!(repo.query_trash_calls()[0].0, OWNER);
+    }
+
+    #[tokio::test]
+    async fn test_restore_all_restores_every_trashed_item_and_reports_counts() {
+        let repo = MockDynamoDbRepository::new()
+            .with_query_trash_response(Ok((vec![trashed("a", OWNER), trashed("b", OWNER)], None)))
+            .with_get_item_response(Ok(Some(trashed("a", OWNER))))
+            .with_get_item_response(Ok(Some(trashed("b", OWNER))));
+
+        let result = restore_all(&repo, OWNER).await.unwrap();
+
+        assert_eq!(result.restored, 2);
+        assert!(result.failed.is_empty());
+        let calls = repo.set_trash_calls();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls.iter().all(|(_, trash)| !*trash),
+            "restore clears the trash flag"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_restore_all_reports_per_item_failures_without_failing_the_call() {
+        let repo = MockDynamoDbRepository::new()
+            .with_query_trash_response(Ok((
+                vec![trashed("a", OWNER), trashed("gone", OWNER)],
+                None,
+            )))
+            .with_get_item_response(Ok(Some(trashed("a", OWNER))))
+            .with_get_item_response(Ok(None));
+
+        let result = restore_all(&repo, OWNER).await.unwrap();
+
+        assert_eq!(result.restored, 1);
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].item_id, "gone");
+    }
+
+    #[tokio::test]
+    async fn test_restore_all_reports_truncation_when_the_budget_is_hit() {
+        let repo = MockDynamoDbRepository::new()
+            .with_query_trash_response(Ok((vec![trashed("a", OWNER)], Some("p2".into()))))
+            .with_query_trash_response(Ok((vec![trashed("b", OWNER)], Some("p3".into()))))
+            .with_query_trash_response(Ok((vec![trashed("c", OWNER)], Some("p4".into()))))
+            .with_get_item_response(Ok(Some(trashed("a", OWNER))))
+            .with_get_item_response(Ok(Some(trashed("b", OWNER))))
+            .with_get_item_response(Ok(Some(trashed("c", OWNER))));
+
+        let result = restore_all(&repo, OWNER).await.unwrap();
+
+        assert_eq!(result.restored, 3);
+        assert!(result.truncated, "a fourth page remains unprocessed");
+        assert_eq!(repo.query_trash_calls().len(), 3, "exactly the budget");
     }
 }

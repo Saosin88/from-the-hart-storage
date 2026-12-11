@@ -106,6 +106,30 @@ Empties the caller's trash permanently (bytes **and** thumbnails, then the row).
 - A huge trash is purged a bounded number of pages per call: when `truncated: true`,
   more items remain — call again until it is `false`.
 
+### Bulk trash and bulk restore
+
+`POST /storage/bulk` now accepts `action: "trash"` and `action: "restore"` in
+addition to `"delete"` and `"move"`. Per-item `{item_id, status, error}` results,
+same shape as delete/move. Both are idempotent; `trash`/`restore` ignore any
+`parent_id`/`move_to_root` target.
+
+```jsonc
+// POST /storage/bulk
+{ "action": "trash",   "items": ["…", "…"] }
+{ "action": "restore", "items": ["…", "…"] }
+```
+
+### `POST /storage/{owner_id}/trash/restore`
+
+Restores every trashed item for the acting identity (the inverse of `trash/purge`).
+
+```jsonc
+200 { "data": { "restored": 3, "failed": [{ "item_id": "…", "error": "…" }], "truncated": false } }
+```
+
+Same contract as purge: always 200, per-item failures in `failed[]`, idempotent,
+and `truncated: true` means more remain — call again until `false`.
+
 ## Behaviour changes to be aware of
 
 - **Trashing a non-empty folder now returns 409 `FOLDER_NOT_EMPTY`** (previously allowed).

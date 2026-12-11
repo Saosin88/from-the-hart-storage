@@ -15,7 +15,7 @@ pub use item::{
     BreadcrumbEntryData, BrowseData, ItemDetail, ItemResponse, ItemSummary, RenameRequest,
     SigningContext, TimelineData,
 };
-pub use purge::{PurgeData, PurgeFailureData};
+pub use purge::{PurgeData, PurgeFailureData, RestoreData};
 pub use signed::{
     SignUrlRequest, SignUrlRequests, SignedUrlData, SignedUrlsData, SignedUrlsResponse,
 };

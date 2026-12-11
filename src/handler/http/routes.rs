@@ -57,6 +57,10 @@ pub fn configure_routes(state: AppState) -> Router {
             routing::post_with(trash::purge_trash, trash::purge_trash_docs),
         )
         .api_route(
+            "/{owner_id}/trash/restore",
+            routing::post_with(trash::restore_trash, trash::restore_trash_docs),
+        )
+        .api_route(
             "/{owner_id}/{item_id}",
             routing::get_with(list::detail, list::detail_docs)
                 .patch_with(item::update, item::update_docs)

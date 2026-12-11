@@ -3,11 +3,14 @@ use crate::error::StorageError;
 use crate::repository::{DynamoDbRepositoryTrait, S3RepositoryTrait};
 use crate::service::file::delete::delete_bytes;
 use crate::service::file::rename::{self, MoveTarget};
+use crate::service::file::trash;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BulkAction {
     Delete,
     Move,
+    Trash,
+    Restore,
 }
 
 impl BulkAction {
@@ -16,6 +19,8 @@ impl BulkAction {
         match value {
             "delete" => Some(BulkAction::Delete),
             "move" => Some(BulkAction::Move),
+            "trash" => Some(BulkAction::Trash),
+            "restore" => Some(BulkAction::Restore),
             _ => None,
         }
     }
@@ -114,6 +119,8 @@ pub async fn bulk(
 
             Ok(results)
         }
+        BulkAction::Trash => bulk_trash(repo, owner_id, item_ids).await,
+        BulkAction::Restore => bulk_restore(repo, owner_id, item_ids).await,
     }
 }
 
@@ -161,6 +168,36 @@ async fn bulk_delete(
         repo.delete_items(&deletable).await?;
     }
 
+    Ok(results)
+}
+
+async fn bulk_trash(
+    repo: &(impl DynamoDbRepositoryTrait + ?Sized),
+    owner_id: &str,
+    item_ids: &[String],
+) -> Result<Vec<BulkItemResult>, StorageError> {
+    let mut results = Vec::with_capacity(item_ids.len());
+    for item_id in item_ids {
+        match trash::trash(repo, owner_id, item_id).await {
+            Ok(_) => results.push(BulkItemResult::ok(item_id)),
+            Err(e) => results.push(BulkItemResult::failed(item_id, e)),
+        }
+    }
+    Ok(results)
+}
+
+async fn bulk_restore(
+    repo: &(impl DynamoDbRepositoryTrait + ?Sized),
+    owner_id: &str,
+    item_ids: &[String],
+) -> Result<Vec<BulkItemResult>, StorageError> {
+    let mut results = Vec::with_capacity(item_ids.len());
+    for item_id in item_ids {
+        match trash::restore(repo, owner_id, item_id).await {
+            Ok(_) => results.push(BulkItemResult::ok(item_id)),
+            Err(e) => results.push(BulkItemResult::failed(item_id, e)),
+        }
+    }
     Ok(results)
 }
 
@@ -443,6 +480,100 @@ mod tests {
     fn test_action_parsing() {
         assert_eq!(BulkAction::parse("delete"), Some(BulkAction::Delete));
         assert_eq!(BulkAction::parse("move"), Some(BulkAction::Move));
+        assert_eq!(BulkAction::parse("trash"), Some(BulkAction::Trash));
+        assert_eq!(BulkAction::parse("restore"), Some(BulkAction::Restore));
         assert_eq!(BulkAction::parse("copy"), None);
+    }
+
+    #[tokio::test]
+    async fn test_bulk_trash_trashes_each_item() {
+        let repo = MockDynamoDbRepository::new()
+            .with_get_item_response(Ok(Some(file("a", OWNER))))
+            .with_get_item_response(Ok(Some(file("b", OWNER))));
+        let s3 = MockS3Repository::new();
+
+        let results = bulk(
+            &repo,
+            &s3,
+            "bucket",
+            OWNER,
+            BulkAction::Trash,
+            &["a".to_string(), "b".to_string()],
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.status == "ok"));
+        let calls = repo.set_trash_calls();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls.iter().all(|(_, trash)| *trash),
+            "bulk trash sets the trash flag"
+        );
+        assert!(s3.delete_object_calls().is_empty(), "trash touches no S3");
+    }
+
+    #[tokio::test]
+    async fn test_bulk_restore_restores_each_item() {
+        let repo = MockDynamoDbRepository::new()
+            .with_get_item_response(Ok(Some(Item {
+                trash: true,
+                trashed_date: Some(1),
+                ..file("a", OWNER)
+            })))
+            .with_get_item_response(Ok(Some(Item {
+                trash: true,
+                trashed_date: Some(2),
+                ..file("b", OWNER)
+            })));
+        let s3 = MockS3Repository::new();
+
+        let results = bulk(
+            &repo,
+            &s3,
+            "bucket",
+            OWNER,
+            BulkAction::Restore,
+            &["a".to_string(), "b".to_string()],
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.status == "ok"));
+        let calls = repo.set_trash_calls();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls.iter().all(|(_, trash)| !*trash),
+            "bulk restore clears the trash flag"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bulk_trash_reports_a_failure_without_failing_the_batch() {
+        let repo = MockDynamoDbRepository::new()
+            .with_get_item_response(Ok(Some(file("a", OWNER))))
+            .with_get_item_response(Ok(None));
+        let s3 = MockS3Repository::new();
+
+        let results = bulk(
+            &repo,
+            &s3,
+            "bucket",
+            OWNER,
+            BulkAction::Trash,
+            &["a".to_string(), "gone".to_string()],
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(results[0].status, "ok");
+        assert_eq!(results[1].status, "failed");
+        assert!(results[1].error.as_deref().unwrap().contains("not found"));
+        assert_eq!(repo.set_trash_calls().len(), 1);
     }
 }

@@ -26,7 +26,9 @@ pub async fn bulk_items(
     Json(body): Json<BulkRequest>,
 ) -> Result<Response, HttpError> {
     let action = BulkAction::parse(&body.action).ok_or_else(|| {
-        HttpError::bad_request(Some("action must be 'delete' or 'move'".to_string()))
+        HttpError::bad_request(Some(
+            "action must be 'delete', 'move', 'trash' or 'restore'".to_string(),
+        ))
     })?;
 
     if body.to_root() && body.parent_id.is_some() {
@@ -72,14 +74,15 @@ pub async fn bulk_items(
 pub fn bulk_items_docs(op: TransformOperation) -> TransformOperation {
     protected(op)
         .description(
-            "Apply one action (`delete` or `move`) to up to 25 items.\n\n\
+            "Apply one action (`delete`, `move`, `trash` or `restore`) to up to 25 items.\n\n\
             Every item is reported individually as `{item_id, status, error?}`, so a \
             partial failure is visible and retrying the same request is safe — \
             already-applied items are no-ops. Folders are only deleted when empty.\n\n\
             `move` accepts either `parent_id` (a folder) or `move_to_root: true` \
-            (the library root); they are mutually exclusive.",
+            (the library root); they are mutually exclusive. `trash` and `restore` \
+            ignore any target and are idempotent.",
         )
-        .summary("Bulk delete or move")
+        .summary("Bulk delete, move, trash or restore")
         .tag("Storage")
 }
 
@@ -175,5 +178,61 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_bulk_trash_reports_results() {
+        let repo = MockDynamoDbRepository::new().with_get_item_response(Ok(Some(file("a"))));
+
+        let response = bulk_items(
+            State(state(repo.clone(), MockS3Repository::new())),
+            StorageUser(OWNER.to_string()),
+            Json(BulkRequest {
+                action: "trash".to_string(),
+                items: vec!["a".to_string()],
+                parent_id: None,
+                move_to_root: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["data"]["results"][0]["status"], "ok");
+        assert_eq!(repo.set_trash_calls().len(), 1);
+        assert!(repo.set_trash_calls()[0].1, "trash sets the flag");
+    }
+
+    #[tokio::test]
+    async fn test_bulk_restore_reports_results() {
+        let repo = MockDynamoDbRepository::new().with_get_item_response(Ok(Some(Item {
+            trash: true,
+            trashed_date: Some(1),
+            ..file("a")
+        })));
+
+        let response = bulk_items(
+            State(state(repo.clone(), MockS3Repository::new())),
+            StorageUser(OWNER.to_string()),
+            Json(BulkRequest {
+                action: "restore".to_string(),
+                items: vec!["a".to_string()],
+                parent_id: None,
+                move_to_root: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["data"]["results"][0]["status"], "ok");
+        assert_eq!(repo.set_trash_calls().len(), 1);
+        assert!(!repo.set_trash_calls()[0].1, "restore clears the flag");
     }
 }
