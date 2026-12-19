@@ -98,7 +98,8 @@ mod tests {
 
     #[test]
     fn test_upload_intent_request_rejects_unknown_fields() {
-        let json = r#"{"files":[{"name":"a.jpg","content_type":"image/jpeg","size":1}],"unknown":"x"}"#;
+        let json =
+            r#"{"files":[{"name":"a.jpg","content_type":"image/jpeg","size":1}],"unknown":"x"}"#;
         assert!(serde_json::from_str::<UploadIntentRequest>(json).is_err());
     }
 }
