@@ -9,6 +9,7 @@ pub mod s3;
 #[cfg(feature = "sqs")]
 pub mod sqs;
 pub mod ssm;
+pub mod telemetry;
 pub mod utils;
 
 #[cfg(test)]

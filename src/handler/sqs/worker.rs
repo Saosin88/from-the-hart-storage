@@ -1,6 +1,7 @@
 use crate::{
     config::TRASH_RETENTION_MS,
     error::StorageError,
+    repository::telemetry::new_correlation_id,
     service::{
         file::{
             delete::purge_trashed_item,
@@ -17,7 +18,7 @@ use aws_lambda_events::event::{
     sqs::{BatchItemFailure, SqsBatchResponse, SqsEvent},
 };
 use std::error::Error;
-use tracing::{error, info, warn};
+use tracing::{Instrument, error, info, warn};
 
 /// Items scanned per page; the next tick resumes by idempotency.
 const SWEEPER_PAGE_LIMIT: i32 = 100;
@@ -83,6 +84,9 @@ pub async fn handle_sqs_event(
         let span = tracing::info_span!(
             "sqs_message",
             message_id = %message_id,
+            correlation_id = %new_correlation_id(),
+            principal_id = tracing::field::Empty,
+            identity_id = tracing::field::Empty,
             message_type = tracing::field::Empty,
             event_type = tracing::field::Empty,
             key = tracing::field::Empty,
@@ -151,10 +155,10 @@ async fn handle_thumbnail_job(state: &AppState, job: &ThumbnailJob) -> Result<()
     .await?
     {
         crate::service::thumbnail::ThumbnailOutcome::Generated => {
-            info!(item = %job.item_id, "Thumbnail generated")
+            info!(item = %job.item_id, state = "READY", "Thumbnail generated")
         }
         crate::service::thumbnail::ThumbnailOutcome::Skipped => {
-            info!(item = %job.item_id, "Thumbnail job skipped")
+            info!(item = %job.item_id, state = "NONE", "Thumbnail job skipped")
         }
     }
     Ok(())
@@ -277,6 +281,15 @@ async fn handle_object_created(state: &AppState, key: &str) -> bool {
         }
     }
 
+    // Trace fields are recorded from the INTENT inside `index_uploaded_object`.
+    let index_span = tracing::info_span!(
+        "index_item",
+        correlation_id = tracing::field::Empty,
+        principal_id = tracing::field::Empty,
+        identity_id = tracing::field::Empty,
+        item_id = tracing::field::Empty,
+    );
+
     match index::index_uploaded_object(
         state.dynamo_db_repository.as_ref(),
         s3_repo.as_ref(),
@@ -284,20 +297,31 @@ async fn handle_object_created(state: &AppState, key: &str) -> bool {
         bucket,
         key,
     )
+    .instrument(index_span.clone())
     .await
     {
         Ok(item) => {
-            info!(item = %item.item_id, key = %key, "Indexed uploaded object");
+            let thumbnail_state = item.thumbnail_state.as_str();
+            index_span.in_scope(|| {
+                info!(
+                    item = %item.item_id,
+                    key = %key,
+                    thumbnail_state,
+                    "Indexed uploaded object"
+                );
+            });
             enqueue_thumbnail_job(state, &item).await;
             true
         }
         Err(e) => {
-            error!(
-                key = %key,
-                error = %e,
-                error_source = ?e.source(),
-                "Failed to index uploaded object"
-            );
+            index_span.in_scope(|| {
+                error!(
+                    key = %key,
+                    error = %e,
+                    error_source = ?e.source(),
+                    "Failed to index uploaded object"
+                );
+            });
             false
         }
     }

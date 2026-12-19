@@ -127,9 +127,10 @@ pub async fn run_thumbnail_job(
     if item.size_bytes > MAX_THUMBNAIL_SOURCE_BYTES {
         tracing::info!(
             item = %item_id,
+            state = "NONE",
             size_bytes = item.size_bytes,
             reason = "source exceeds the size ceiling",
-            "Skipping thumbnail"
+            "Thumbnail skipped"
         );
         return skip_permanently(ddb, &item).await;
     }
@@ -144,8 +145,9 @@ pub async fn run_thumbnail_job(
     if fits {
         tracing::info!(
             item = %item_id,
+            state = "NONE",
             reason = "source fits within the thumbnail edge",
-            "Skipping thumbnail"
+            "Thumbnail skipped"
         );
         return skip_permanently(ddb, &item).await;
     }
@@ -157,10 +159,11 @@ pub async fn run_thumbnail_job(
         .ok()
         .flatten()
     else {
-        tracing::warn!(
+        tracing::info!(
             item = %item_id,
+            state = "NONE",
             reason = "rendering failed or timed out",
-            "Skipping thumbnail"
+            "Thumbnail skipped"
         );
         return skip_permanently(ddb, &item).await;
     };
@@ -169,10 +172,11 @@ pub async fn run_thumbnail_job(
     if thumbnail.bytes.len() >= source_len {
         tracing::info!(
             item = %item_id,
+            state = "NONE",
             derivative_bytes = thumbnail.bytes.len(),
             source_bytes = source_len,
             reason = "derivative is not smaller than the source",
-            "Skipping thumbnail"
+            "Thumbnail skipped"
         );
         return skip_permanently(ddb, &item).await;
     }
@@ -187,6 +191,8 @@ pub async fn run_thumbnail_job(
 
     ddb.set_thumbnail_state(&item, ThumbnailState::Ready)
         .await?;
+
+    tracing::info!(item = %item_id, state = "READY", "Thumbnail ready");
 
     Ok(ThumbnailOutcome::Generated)
 }

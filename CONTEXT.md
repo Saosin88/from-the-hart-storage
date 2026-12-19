@@ -60,7 +60,7 @@ The set of **GRANT**s where the caller is the recipient (`Query(GSI3, RECIPIENT#
 
 ### INTENT
 
-An API-validated upload record (`INTENT#{item_id}` / `META`) written before the client PUTs bytes. Binds `item_id` → `owner_id`, `parent_id`, `name`, `content_type`. It is the worker's only trusted source for the logical location, since the S3 key is an opaque UUID pair. Deleted as soon as the **ITEM** is written; a 24 h TTL covers the crash window.
+An API-validated upload record (`INTENT#{item_id}` / `META`) written before the client PUTs bytes. Binds `item_id` → `owner_id`, `parent_id`, `name`, `content_type`, plus the upload request's `correlation_id` and `principal_id` (logging only) so the async worker can link indexing back to the request. It is the worker's only trusted source for the logical location, since the S3 key is an opaque UUID pair. Deleted as soon as the **ITEM** is written; a 24 h TTL covers the crash window.
 
 - _Avoid:_ "x-amz-meta tag" (client-controlled, untrusted), "upload session"
 - _Relationships:_ An **INTENT** references exactly one pending **item_id** and one target parent **ITEM**.

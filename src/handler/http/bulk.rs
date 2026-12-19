@@ -57,6 +57,18 @@ pub async fn bulk_items(
     )
     .await?;
 
+    let ok = results
+        .iter()
+        .filter(|result| result.status == "ok")
+        .count();
+    tracing::info!(
+        action = %body.action,
+        owner = %acting_identity,
+        ok,
+        failed = results.len() - ok,
+        "Bulk action completed"
+    );
+
     let data = BulkData {
         results: results
             .into_iter()

@@ -1,6 +1,7 @@
 use crate::{
     config::{MAX_SINGLE_PUT_BYTES, PRESIGNED_PUT_TTL_SECS},
     handler::http::{
+        correlation::RequestContext,
         dto::{
             UploadFileRequest, UploadIntentData, UploadIntentRequest, UploadIntentResponse,
             UploadIntentsData,
@@ -73,6 +74,11 @@ fn validated_content_type(file: &UploadFileRequest) -> Result<String, HttpError>
 pub async fn create_uploads(
     State(state): State<AppState>,
     StorageUser(acting_identity): StorageUser,
+    RequestContext {
+        correlation_id,
+        principal_id,
+        ..
+    }: RequestContext,
     Json(request): Json<UploadIntentRequest>,
 ) -> Result<Response, HttpError> {
     request
@@ -101,13 +107,16 @@ pub async fn create_uploads(
             )
             .await?;
 
-        intents.push(Intent::new(
-            item_id.clone(),
-            acting_identity.clone(),
-            parent_id,
-            file.name.clone(),
-            content_type.clone(),
-        ));
+        intents.push(
+            Intent::new(
+                item_id.clone(),
+                acting_identity.clone(),
+                parent_id,
+                file.name.clone(),
+                content_type.clone(),
+            )
+            .with_trace(correlation_id.clone(), principal_id.clone()),
+        );
         uploads.push(UploadIntentData {
             item_id,
             upload_url,
@@ -186,6 +195,14 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
+    fn trace() -> RequestContext {
+        RequestContext {
+            correlation_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            principal_id: Some("principal-1".to_string()),
+            identity_id: OWNER.to_string(),
+        }
+    }
+
     async fn intent_for_content_type(repo: MockDynamoDbRepository, content_type: &str) -> Intent {
         let s3 = MockS3Repository::new();
         let mut request = request(None, 1024);
@@ -194,6 +211,7 @@ mod tests {
         create_uploads(
             State(state(repo.clone(), s3)),
             StorageUser(OWNER.to_string()),
+            trace(),
             Json(request),
         )
         .await
@@ -211,6 +229,7 @@ mod tests {
             let error = create_uploads(
                 State(state(repo, MockS3Repository::new())),
                 StorageUser(OWNER.to_string()),
+                trace(),
                 Json(request(None, size)),
             )
             .await
@@ -237,6 +256,7 @@ mod tests {
         let error = create_uploads(
             State(state(repo, MockS3Repository::new())),
             StorageUser(OWNER.to_string()),
+            trace(),
             Json(request(Some("f1"), 1024)),
         )
         .await
@@ -281,6 +301,7 @@ mod tests {
         create_uploads(
             State(state(repo, s3.clone())),
             StorageUser(OWNER.to_string()),
+            trace(),
             Json(request),
         )
         .await
@@ -303,6 +324,7 @@ mod tests {
         let response = create_uploads(
             State(state(repo, s3)),
             StorageUser(OWNER.to_string()),
+            trace(),
             Json(request),
         )
         .await
@@ -324,6 +346,7 @@ mod tests {
         let response = create_uploads(
             State(state(repo.clone(), s3.clone())),
             StorageUser(OWNER.to_string()),
+            trace(),
             Json(request(None, 161_713)),
         )
         .await
@@ -361,6 +384,7 @@ mod tests {
         create_uploads(
             State(state(repo.clone(), MockS3Repository::new())),
             StorageUser(OWNER.to_string()),
+            trace(),
             Json(request(Some("f1"), 10)),
         )
         .await
@@ -375,6 +399,7 @@ mod tests {
         let error = create_uploads(
             State(state(missing, MockS3Repository::new())),
             StorageUser(OWNER.to_string()),
+            trace(),
             Json(request(Some("nope"), 10)),
         )
         .await
@@ -391,6 +416,7 @@ mod tests {
         let error = create_uploads(
             State(state(foreign, MockS3Repository::new())),
             StorageUser(OWNER.to_string()),
+            trace(),
             Json(request(Some("f1"), 10)),
         )
         .await
@@ -406,6 +432,7 @@ mod tests {
         let oversized = create_uploads(
             State(state(repo.clone(), MockS3Repository::new())),
             StorageUser(OWNER.to_string()),
+            trace(),
             Json(request(None, MAX_SINGLE_PUT_BYTES + 1)),
         )
         .await
@@ -415,6 +442,7 @@ mod tests {
         let empty = create_uploads(
             State(state(repo, MockS3Repository::new())),
             StorageUser(OWNER.to_string()),
+            trace(),
             Json(UploadIntentRequest { files: vec![] }),
         )
         .await
@@ -435,6 +463,7 @@ mod tests {
         let error = create_uploads(
             State(state(repo, s3)),
             StorageUser(OWNER.to_string()),
+            trace(),
             Json(request),
         )
         .await
@@ -457,6 +486,7 @@ mod tests {
         let response = create_uploads(
             State(state(repo.clone(), MockS3Repository::new())),
             StorageUser(OWNER.to_string()),
+            trace(),
             Json(request),
         )
         .await

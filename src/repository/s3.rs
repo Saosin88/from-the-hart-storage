@@ -1,4 +1,5 @@
 use crate::error::StorageError;
+use crate::repository::telemetry::timed;
 
 use aws_sdk_s3::{
     Client, operation::head_object::HeadObjectOutput, presigning::PresigningConfig,
@@ -34,18 +35,21 @@ impl crate::repository::S3RepositoryTrait for S3Repository {
         bucket: &str,
         key: &str,
     ) -> Result<HeadObjectOutput, StorageError> {
-        self.client
-            .head_object()
-            .bucket(bucket)
-            .key(key)
-            .send()
-            .await
-            .map_err(|e| {
-                s3_error(
-                    format!("Failed to get S3 object metadata for s3://{bucket}/{key}"),
-                    e,
-                )
-            })
+        timed("S3", "head_object", async {
+            self.client
+                .head_object()
+                .bucket(bucket)
+                .key(key)
+                .send()
+                .await
+                .map_err(|e| {
+                    s3_error(
+                        format!("Failed to get S3 object metadata for s3://{bucket}/{key}"),
+                        e,
+                    )
+                })
+        })
+        .await
     }
 
     async fn fetch_head_bytes(
@@ -54,51 +58,57 @@ impl crate::repository::S3RepositoryTrait for S3Repository {
         key: &str,
         num_bytes: u64,
     ) -> Result<Vec<u8>, StorageError> {
-        let range = format!("bytes={}-{}", 0, num_bytes.saturating_sub(1));
+        timed("S3", "get_object_range", async {
+            let range = format!("bytes={}-{}", 0, num_bytes.saturating_sub(1));
 
-        let response = self
-            .client
-            .get_object()
-            .bucket(bucket)
-            .key(key)
-            .range(&range)
-            .send()
-            .await
-            .map_err(|e| {
-                s3_error(
-                    format!("Failed to fetch range {range} of s3://{bucket}/{key}"),
-                    e,
-                )
-            })?;
+            let response = self
+                .client
+                .get_object()
+                .bucket(bucket)
+                .key(key)
+                .range(&range)
+                .send()
+                .await
+                .map_err(|e| {
+                    s3_error(
+                        format!("Failed to fetch range {range} of s3://{bucket}/{key}"),
+                        e,
+                    )
+                })?;
 
-        let bytes = response
-            .body
-            .collect()
-            .await
-            .map_err(|e| s3_error(format!("Failed to read s3://{bucket}/{key} body"), e))?
-            .into_bytes();
+            let bytes = response
+                .body
+                .collect()
+                .await
+                .map_err(|e| s3_error(format!("Failed to read s3://{bucket}/{key} body"), e))?
+                .into_bytes();
 
-        Ok(bytes.to_vec())
+            Ok(bytes.to_vec())
+        })
+        .await
     }
 
     async fn get_object_bytes(&self, bucket: &str, key: &str) -> Result<Vec<u8>, StorageError> {
-        let response = self
-            .client
-            .get_object()
-            .bucket(bucket)
-            .key(key)
-            .send()
-            .await
-            .map_err(|e| s3_error(format!("Failed to get s3://{bucket}/{key}"), e))?;
+        timed("S3", "get_object", async {
+            let response = self
+                .client
+                .get_object()
+                .bucket(bucket)
+                .key(key)
+                .send()
+                .await
+                .map_err(|e| s3_error(format!("Failed to get s3://{bucket}/{key}"), e))?;
 
-        let bytes = response
-            .body
-            .collect()
-            .await
-            .map_err(|e| s3_error(format!("Failed to read s3://{bucket}/{key} body"), e))?
-            .into_bytes();
+            let bytes = response
+                .body
+                .collect()
+                .await
+                .map_err(|e| s3_error(format!("Failed to read s3://{bucket}/{key} body"), e))?
+                .into_bytes();
 
-        Ok(bytes.to_vec())
+            Ok(bytes.to_vec())
+        })
+        .await
     }
 
     async fn presign_put(
@@ -108,31 +118,39 @@ impl crate::repository::S3RepositoryTrait for S3Repository {
         content_type: &str,
         ttl_secs: u64,
     ) -> Result<String, StorageError> {
-        let presigning_config = PresigningConfig::expires_in(Duration::from_secs(ttl_secs))
-            .map_err(|e| s3_error("Invalid presigning TTL".to_string(), e))?;
+        timed("S3", "presign_put", async {
+            let presigning_config = PresigningConfig::expires_in(Duration::from_secs(ttl_secs))
+                .map_err(|e| s3_error("Invalid presigning TTL".to_string(), e))?;
 
-        let request = self
-            .client
-            .put_object()
-            .bucket(bucket)
-            .key(key)
-            .content_type(content_type)
-            .presigned(presigning_config)
-            .await
-            .map_err(|e| s3_error(format!("Failed to presign PUT for s3://{bucket}/{key}"), e))?;
+            let request = self
+                .client
+                .put_object()
+                .bucket(bucket)
+                .key(key)
+                .content_type(content_type)
+                .presigned(presigning_config)
+                .await
+                .map_err(|e| {
+                    s3_error(format!("Failed to presign PUT for s3://{bucket}/{key}"), e)
+                })?;
 
-        Ok(request.uri().to_string())
+            Ok(request.uri().to_string())
+        })
+        .await
     }
 
     async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), StorageError> {
-        self.client
-            .delete_object()
-            .bucket(bucket)
-            .key(key)
-            .send()
-            .await
-            .map_err(|e| s3_error(format!("Failed to delete s3://{bucket}/{key}"), e))?;
-        Ok(())
+        timed("S3", "delete_object", async {
+            self.client
+                .delete_object()
+                .bucket(bucket)
+                .key(key)
+                .send()
+                .await
+                .map_err(|e| s3_error(format!("Failed to delete s3://{bucket}/{key}"), e))?;
+            Ok(())
+        })
+        .await
     }
 
     async fn put_object(
@@ -142,16 +160,19 @@ impl crate::repository::S3RepositoryTrait for S3Repository {
         body: Vec<u8>,
         content_type: &str,
     ) -> Result<(), StorageError> {
-        self.client
-            .put_object()
-            .bucket(bucket)
-            .key(key)
-            .content_type(content_type)
-            .body(ByteStream::from(body))
-            .send()
-            .await
-            .map_err(|e| s3_error(format!("Failed to put s3://{bucket}/{key}"), e))?;
-        Ok(())
+        timed("S3", "put_object", async {
+            self.client
+                .put_object()
+                .bucket(bucket)
+                .key(key)
+                .content_type(content_type)
+                .body(ByteStream::from(body))
+                .send()
+                .await
+                .map_err(|e| s3_error(format!("Failed to put s3://{bucket}/{key}"), e))?;
+            Ok(())
+        })
+        .await
     }
 }
 

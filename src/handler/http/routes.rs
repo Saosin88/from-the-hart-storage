@@ -1,7 +1,7 @@
 use crate::{
     handler::http::{
-        bulk, entitlement::entitlement_gate, folder, health, item, list, media,
-        openapi::create_api_docs, signed_urls, trash, upload,
+        bulk, correlation::request_span, entitlement::entitlement_gate, folder, health, item, list,
+        media, openapi::create_api_docs, signed_urls, trash, upload,
     },
     state::AppState,
 };
@@ -78,10 +78,11 @@ pub fn configure_routes(state: AppState) -> Router {
             "/{owner_id}/{item_id}/restore",
             routing::post_with(trash::restore_item, trash::restore_item_docs),
         )
-        .route_layer(middleware::from_fn(entitlement_gate));
+        .route_layer(middleware::from_fn(entitlement_gate))
+        .route_layer(middleware::from_fn(request_span));
 
-    // Public surface: no gate.
-    let storage_router = ApiRouter::new()
+    // Public surface: no gate, still correlation-scoped.
+    let public_router = ApiRouter::new()
         .api_route(
             "/health",
             routing::get_with(health::health, health::health_docs),
@@ -105,7 +106,9 @@ pub fn configure_routes(state: AppState) -> Router {
                 .with_title("From The Hart Storage API")
                 .axum_route(),
         )
-        .merge(protected_router);
+        .route_layer(middleware::from_fn(request_span));
+
+    let storage_router = public_router.merge(protected_router);
 
     ApiRouter::new()
         .nest("/storage", storage_router)

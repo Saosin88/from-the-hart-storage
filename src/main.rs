@@ -1,8 +1,7 @@
 use from_the_hart_storage::{
     config,
     handler::http::routes,
-    logging,
-    repository::{dynamodb::DynamoDbRepository, s3::S3Repository, ssm::SsmRepository},
+    repository::{self, dynamodb::DynamoDbRepository, s3::S3Repository, ssm::SsmRepository},
     service::access::CloudFrontSigner,
     state::AppState,
 };
@@ -14,7 +13,7 @@ use tracing::{info, warn};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    logging::init_logging();
+    repository::telemetry::init_logging();
     config::init_config()?;
 
     let ddb_repo = Arc::new(DynamoDbRepository::new().await);

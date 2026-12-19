@@ -30,6 +30,12 @@ pub async fn create(
     )
     .await?;
 
+    tracing::info!(
+        folder = %folder.item_id,
+        parent = %folder.parent_id,
+        "Folder created"
+    );
+
     let signer = require_signer(&state)?;
     let signing = SigningContext::owner(&signer);
 

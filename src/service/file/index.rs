@@ -134,6 +134,19 @@ pub async fn index_uploaded_object(
             item_id: item_id.clone(),
         })?;
 
+    let span = tracing::Span::current();
+    let correlation_id = if intent.correlation_id.is_empty() {
+        crate::repository::telemetry::new_correlation_id()
+    } else {
+        intent.correlation_id.clone()
+    };
+    span.record("correlation_id", correlation_id.as_str());
+    span.record("item_id", item_id.as_str());
+    span.record("identity_id", intent.owner_id.as_str());
+    if let Some(principal_id) = &intent.principal_id {
+        span.record("principal_id", principal_id.as_str());
+    }
+
     if intent.owner_id != owner_id {
         return Err(IndexError::OwnerMismatch {
             key_owner: owner_id,
@@ -188,7 +201,11 @@ pub async fn index_uploaded_object(
     match s3.fetch_head_bytes(bucket, key, metadata_read).await {
         Ok(bytes) => metadata.extract_metadata(&bytes, &mut item).await,
         // Extraction is best-effort: the item is still indexed (REQ-Metadata).
-        Err(e) => tracing::warn!(item = %item.item_id, error = %e, "Metadata read failed"),
+        Err(e) => tracing::info!(
+            item = %item.item_id,
+            reason = %e,
+            "Metadata extraction skipped"
+        ),
     }
 
     // Terminal NONE for non-images keeps clients from waiting on a derivative

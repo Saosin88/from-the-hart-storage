@@ -1,8 +1,7 @@
 use from_the_hart_storage::{
     config,
     handler::http::routes,
-    logging,
-    repository::{dynamodb::DynamoDbRepository, s3::S3Repository, ssm::SsmRepository},
+    repository::{self, dynamodb::DynamoDbRepository, s3::S3Repository, ssm::SsmRepository},
     service::access::CloudFrontSigner,
     state::AppState,
 };
@@ -15,7 +14,7 @@ use tracing::info;
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    logging::init_logging();
+    repository::telemetry::init_logging();
 
     config::init_config().map_err(|e| Error::from(format!("Failed to load config: {}", e)))?;
 

@@ -31,6 +31,7 @@ pub async fn trash_item(
     verify_owner(&owner_id, &acting_identity)?;
 
     let item = trash::trash(state.dynamo_db_repository.as_ref(), &owner_id, &item_id).await?;
+    tracing::info!(item = %item.item_id, "Item trashed");
     respond_with_item(&state, &item)
 }
 
@@ -43,6 +44,7 @@ pub async fn restore_item(
     verify_owner(&owner_id, &acting_identity)?;
 
     let item = trash::restore(state.dynamo_db_repository.as_ref(), &owner_id, &item_id).await?;
+    tracing::info!(item = %item.item_id, "Item restored");
     respond_with_item(&state, &item)
 }
 
@@ -81,6 +83,14 @@ pub async fn purge_trash(
     )
     .await?;
 
+    tracing::info!(
+        owner = %owner_id,
+        deleted = result.deleted,
+        failed = result.failed.len(),
+        truncated = result.truncated,
+        "Trash purged"
+    );
+
     let data = PurgeData {
         deleted: result.deleted,
         failed: result
@@ -106,6 +116,14 @@ pub async fn restore_trash(
     verify_owner(&owner_id, &acting_identity)?;
 
     let result = trash::restore_all(state.dynamo_db_repository.as_ref(), &owner_id).await?;
+
+    tracing::info!(
+        owner = %owner_id,
+        restored = result.restored,
+        failed = result.failed.len(),
+        truncated = result.truncated,
+        "Trash restored"
+    );
 
     let data = RestoreData {
         restored: result.restored,

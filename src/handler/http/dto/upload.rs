@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// One file to upload. `parent_id` is `None` for the library root.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UploadFileRequest {
     #[serde(default)]
     pub parent_id: Option<String>,
@@ -14,6 +15,7 @@ pub struct UploadFileRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UploadIntentRequest {
     pub files: Vec<UploadFileRequest>,
 }
@@ -86,5 +88,17 @@ mod tests {
         let json = r#"{"files":[{"name":"a.jpg","content_type":"image/jpeg","size":1}]}"#;
         let request: UploadIntentRequest = serde_json::from_str(json).unwrap();
         assert_eq!(request.files[0].parent_id, None);
+    }
+
+    #[test]
+    fn test_upload_file_request_rejects_unknown_fields() {
+        let json = r#"{"name":"a.jpg","content_type":"image/jpeg","size":1,"unknown":"x"}"#;
+        assert!(serde_json::from_str::<UploadFileRequest>(json).is_err());
+    }
+
+    #[test]
+    fn test_upload_intent_request_rejects_unknown_fields() {
+        let json = r#"{"files":[{"name":"a.jpg","content_type":"image/jpeg","size":1}],"unknown":"x"}"#;
+        assert!(serde_json::from_str::<UploadIntentRequest>(json).is_err());
     }
 }

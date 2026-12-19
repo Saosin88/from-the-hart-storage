@@ -51,6 +51,16 @@ pub async fn update(
     )
     .await?;
 
+    tracing::info!(
+        item = %item.item_id,
+        kind = item.kind.as_str(),
+        name = %item.name,
+        parent_id = %item.parent_id,
+        renamed = body.name.is_some(),
+        moved = destination.is_some(),
+        "Item updated"
+    );
+
     let signer = require_signer(&state)?;
     let signing = SigningContext::owner(&signer);
 
@@ -82,6 +92,8 @@ pub async fn delete_item(
         &item_id,
     )
     .await?;
+
+    tracing::info!(item = %item_id, owner = %owner_id, "Item deleted");
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }

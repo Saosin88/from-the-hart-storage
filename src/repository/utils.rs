@@ -286,6 +286,15 @@ pub fn intent_to_dynamo_item(intent: &Intent) -> HashMap<String, AttributeValue>
     attrs.insert("parent_id".to_string(), s(intent.parent_id.clone()));
     attrs.insert("name".to_string(), s(intent.name.clone()));
     attrs.insert("content_type".to_string(), s(intent.content_type.clone()));
+    if !intent.correlation_id.is_empty() {
+        attrs.insert(
+            "correlation_id".to_string(),
+            s(intent.correlation_id.clone()),
+        );
+    }
+    if let Some(principal_id) = &intent.principal_id {
+        attrs.insert("principal_id".to_string(), s(principal_id.clone()));
+    }
     attrs.insert("ttl".to_string(), n(intent.ttl));
 
     attrs
@@ -300,6 +309,8 @@ pub fn dynamo_item_to_intent(
         parent_id: required_str(attrs, "parent_id")?,
         name: required_str(attrs, "name")?,
         content_type: required_str(attrs, "content_type")?,
+        correlation_id: optional_str(attrs, "correlation_id").unwrap_or_default(),
+        principal_id: optional_str(attrs, "principal_id"),
         ttl: required_i64(attrs, "ttl")?,
     })
 }
@@ -624,12 +635,32 @@ mod tests {
             "f1".into(),
             "cat.jpg".into(),
             "image/jpeg".into(),
-        );
+        )
+        .with_trace("cid-1", Some("principal-1".into()));
         let attrs = intent_to_dynamo_item(&intent);
 
         assert_eq!(attrs["PK"].as_s().unwrap(), "INTENT#i1");
         assert!(attrs.contains_key("ttl"));
+        assert_eq!(attrs["correlation_id"].as_s().unwrap(), "cid-1");
+        assert_eq!(attrs["principal_id"].as_s().unwrap(), "principal-1");
         assert_eq!(dynamo_item_to_intent(&attrs).unwrap(), intent);
+    }
+
+    #[test]
+    fn test_intent_without_trace_fields_roundtrips() {
+        let intent = Intent::new(
+            "i2".into(),
+            OWNER.into(),
+            "f1".into(),
+            "dog.jpg".into(),
+            "image/jpeg".into(),
+        );
+        let attrs = intent_to_dynamo_item(&intent);
+        assert!(!attrs.contains_key("correlation_id"));
+        assert!(!attrs.contains_key("principal_id"));
+        let read = dynamo_item_to_intent(&attrs).unwrap();
+        assert!(read.correlation_id.is_empty());
+        assert_eq!(read.principal_id, None);
     }
 
     #[test]

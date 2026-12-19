@@ -1,4 +1,5 @@
 pub mod bulk;
+pub mod correlation;
 pub mod dto;
 pub mod entitlement;
 pub mod error;

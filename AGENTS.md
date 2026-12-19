@@ -35,7 +35,7 @@ cargo build --profile release-dev --features http  # Fast CI build for Lambda
 | `src/bin/` | Lambda entry points | `bootstrap_http.rs`, `bootstrap_sqs.rs` |
 | `terraform/` | Per-project IaC | Separate `prod/` and `dev/` dirs |
 
-No `mod.rs` files anywhere — 2018 edition convention (`foo.rs` + `foo/` directory).
+No `mod.rs` files anywhere — `foo.rs` + `foo/` directory (Rust 2018 module layout; the crate `edition` is 2024).
 
 ## Architecture
 
@@ -101,7 +101,7 @@ expiry only; trashed ITEMs carry no `ttl`.
 ### Identity-keyed storage
 
 - **`owner_id`/`recipient_id` hold Identity IDs** — UUIDs from the Identity service, never Firebase Principal UIDs.
-- **`acting_identity` is the seam** — `Claims.acting_identity` is the single source of the caller's Identity. Handlers take `StorageUser(acting_identity)`; nothing else reads the Principal UID (Storage no longer reads it at all).
+- **`acting_identity` is the seam** — `Claims.acting_identity` is the single source of the caller's Identity. Handlers take `StorageUser(acting_identity)`; authorization keeps keying exclusively on the acting Identity. The JWT `sub` (Principal UID) is decoded for **logging only** (`principal_id` log field, propagated to the upload INTENT); it is never an authorization or keying input.
 - **Handlers MUST enforce `owner_id == acting_identity` + `"owner"` role** — the `StorageUser` extractor enforces the exact `"owner"` role (403 fail closed); the wildcard handler then validates `owner_id` is a UUID (400) and equals `acting_identity` (404, no existence leak) before any repository call. Storage reads exactly two authorization values: the `"storage"` entitlement and the `"owner"` role.
 - **SQS trusts the INTENT, not the key** — there is no token in the SQS path. The key's first segment supplies the owner and must match the INTENT's `owner_id`; a mismatch or missing INTENT fails the batch item → DLQ. No JWT, no client-supplied metadata is trusted.
 

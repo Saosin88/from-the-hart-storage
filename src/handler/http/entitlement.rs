@@ -2,7 +2,11 @@
 //! Decodes the JWT once and hands [`Claims`] to handlers via request extensions.
 
 use crate::{
-    handler::http::error::HttpError,
+    handler::http::{
+        correlation::{CorrelationId, RequestContext},
+        error::HttpError,
+    },
+    repository::telemetry::new_correlation_id,
     utils::jwt::{Claims, extract_claims_from_jwt},
 };
 use axum::{
@@ -22,13 +26,42 @@ pub async fn entitlement_gate(mut request: Request, next: Next) -> Result<Respon
         .headers()
         .get(AUTHORIZATION_HEADER)
         .and_then(|value| value.to_str().ok())
-        .ok_or_else(HttpError::unauthorized)?;
+        .ok_or_else(|| {
+            tracing::error!(
+                reason = "missing authorization header",
+                "Authentication failed"
+            );
+            HttpError::unauthorized()
+        })?;
 
-    let claims = extract_claims_from_jwt(header)?;
+    let claims = extract_claims_from_jwt(header).inspect_err(|error| {
+        tracing::error!(%error, "Authentication failed: invalid token");
+    })?;
+
+    // `sub` is read for logging only; authorization stays keyed on acting_identity.
+    let principal_id = claims.sub().map(str::to_string);
+    let correlation_id = request
+        .extensions()
+        .get::<CorrelationId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_else(new_correlation_id);
+
+    let span = tracing::Span::current();
+    if let Some(principal_id) = &principal_id {
+        span.record("principal_id", principal_id.as_str());
+    }
+    span.record("identity_id", claims.acting_identity());
+
+    request.extensions_mut().insert(RequestContext {
+        correlation_id,
+        principal_id: principal_id.clone(),
+        identity_id: claims.acting_identity().to_string(),
+    });
 
     if !claims.has_storage_entitlement() {
         tracing::warn!(
             acting_identity = %claims.acting_identity(),
+            reason = "missing storage entitlement",
             path = %request.uri().path(),
             "Denied: 'storage' entitlement missing"
         );
@@ -105,6 +138,7 @@ mod tests {
             exp: None,
             iat: None,
             entitlements: Some(vec!["storage".to_string()]),
+            sub: None,
         }
     }
 
@@ -131,6 +165,7 @@ mod tests {
             exp: None,
             iat: None,
             entitlements: Some(vec!["storage".to_string()]),
+            sub: None,
         }));
 
         let error = StorageUser::from_request_parts(&mut parts, &())

@@ -13,6 +13,7 @@ use crate::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::telemetry::timed;
 use super::utils::{
     children_gsi_pk, children_gsi_sk, dynamo_item_to_grant, dynamo_item_to_intent,
     dynamo_item_to_item, intent_to_dynamo_item, item_pk, item_to_dynamo_item, media_gsi_pk,
@@ -126,37 +127,43 @@ impl DynamoDbRepository {
 #[async_trait::async_trait]
 impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
     async fn put_item(&self, item: &Item) -> Result<(), StorageError> {
-        self.client
-            .put_item()
-            .table_name(&self.table_name)
-            .set_item(Some(item_to_dynamo_item(item)))
-            .send()
-            .await
-            .map_err(|e| StorageError::DynamoDb {
-                context: format!("Failed to put item {}", item.item_id),
-                source: Some(e.into()),
-            })?;
-        Ok(())
+        timed("DynamoDB", "put_item", async {
+            self.client
+                .put_item()
+                .table_name(&self.table_name)
+                .set_item(Some(item_to_dynamo_item(item)))
+                .send()
+                .await
+                .map_err(|e| StorageError::DynamoDb {
+                    context: format!("Failed to put item {}", item.item_id),
+                    source: Some(e.into()),
+                })?;
+            Ok(())
+        })
+        .await
     }
 
     async fn get_item(&self, item_id: &str) -> Result<Option<Item>, StorageError> {
-        let output = self
-            .client
-            .get_item()
-            .table_name(&self.table_name)
-            .key("PK", AttributeValue::S(item_pk(item_id)))
-            .key("SK", AttributeValue::S(ITEM_SK.to_string()))
-            .send()
-            .await
-            .map_err(|e| StorageError::DynamoDb {
-                context: format!("Failed to get item {item_id}"),
-                source: Some(e.into()),
-            })?;
+        timed("DynamoDB", "get_item", async {
+            let output = self
+                .client
+                .get_item()
+                .table_name(&self.table_name)
+                .key("PK", AttributeValue::S(item_pk(item_id)))
+                .key("SK", AttributeValue::S(ITEM_SK.to_string()))
+                .send()
+                .await
+                .map_err(|e| StorageError::DynamoDb {
+                    context: format!("Failed to get item {item_id}"),
+                    source: Some(e.into()),
+                })?;
 
-        output
-            .item
-            .map(|attrs| dynamo_item_to_item(&attrs))
-            .transpose()
+            output
+                .item
+                .map(|attrs| dynamo_item_to_item(&attrs))
+                .transpose()
+        })
+        .await
     }
 
     async fn update_item(
@@ -165,16 +172,17 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
         name: Option<&str>,
         parent_id: Option<&str>,
     ) -> Result<Item, StorageError> {
-        let mut updated = item.clone();
-        if let Some(name) = name {
-            updated.name = name.to_string();
-        }
-        if let Some(parent_id) = parent_id {
-            updated.parent_id = parent_id.to_string();
-        }
+        timed("DynamoDB", "update_item", async {
+            let mut updated = item.clone();
+            if let Some(name) = name {
+                updated.name = name.to_string();
+            }
+            if let Some(parent_id) = parent_id {
+                updated.parent_id = parent_id.to_string();
+            }
 
-        // Name/parent both feed the children-index sort key, so rewrite it whole.
-        let output = self
+            // Name/parent both feed the children-index sort key, so rewrite it whole.
+            let output = self
             .client
             .update_item()
             .table_name(&self.table_name)
@@ -200,27 +208,32 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
                 source: Some(e.into()),
             })?;
 
-        let attrs = output.attributes.ok_or_else(|| StorageError::DynamoDb {
-            context: "UpdateItem returned no attributes".to_string(),
-            source: None,
-        })?;
+            let attrs = output.attributes.ok_or_else(|| StorageError::DynamoDb {
+                context: "UpdateItem returned no attributes".to_string(),
+                source: None,
+            })?;
 
-        dynamo_item_to_item(&attrs)
+            dynamo_item_to_item(&attrs)
+        })
+        .await
     }
 
     async fn delete_item(&self, item_id: &str) -> Result<(), StorageError> {
-        self.client
-            .delete_item()
-            .table_name(&self.table_name)
-            .key("PK", AttributeValue::S(item_pk(item_id)))
-            .key("SK", AttributeValue::S(ITEM_SK.to_string()))
-            .send()
-            .await
-            .map_err(|e| StorageError::DynamoDb {
-                context: format!("Failed to delete item {item_id}"),
-                source: Some(e.into()),
-            })?;
-        Ok(())
+        timed("DynamoDB", "delete_item", async {
+            self.client
+                .delete_item()
+                .table_name(&self.table_name)
+                .key("PK", AttributeValue::S(item_pk(item_id)))
+                .key("SK", AttributeValue::S(ITEM_SK.to_string()))
+                .send()
+                .await
+                .map_err(|e| StorageError::DynamoDb {
+                    context: format!("Failed to delete item {item_id}"),
+                    source: Some(e.into()),
+                })?;
+            Ok(())
+        })
+        .await
     }
 
     async fn delete_items(&self, item_ids: &[String]) -> Result<(), StorageError> {
@@ -239,114 +252,117 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
             })
             .collect::<Result<Vec<WriteRequest>, StorageError>>()?;
 
-        self.batch_write(requests).await
+        timed("DynamoDB", "delete_items", self.batch_write(requests)).await
     }
 
     async fn set_trash(&self, item: &Item, trash: bool) -> Result<Item, StorageError> {
-        // Sparse-index swap: a trashed item leaves browse and timeline, and
-        // rejoins them on restore. No `ttl` either way — the sweeper owns expiry.
-        let output = if trash {
-            let trashed = Item {
-                trash: true,
-                trashed_date: Some(crate::utils::time::now_as_unix_millis()),
-                ..item.clone()
-            };
-            let names = HashMap::from([
-                ("#trash".to_string(), "trash".to_string()),
-                ("#trashed_date".to_string(), "trashed_date".to_string()),
-                ("#gsi1pk".to_string(), "GSI1PK".to_string()),
-                ("#gsi1sk".to_string(), "GSI1SK".to_string()),
-                ("#gsi2pk".to_string(), "GSI2PK".to_string()),
-                ("#gsi2sk".to_string(), "GSI2SK".to_string()),
-            ]);
-            let values = HashMap::from([
-                (":trash".to_string(), AttributeValue::Bool(true)),
-                (
-                    ":trashed_date".to_string(),
-                    AttributeValue::N(trashed.trashed_date.unwrap_or_default().to_string()),
-                ),
-                (
-                    ":gsi4pk".to_string(),
-                    AttributeValue::S(trash_gsi_pk(&item.owner_id)),
-                ),
-                (
-                    ":gsi4sk".to_string(),
-                    AttributeValue::S(trash_gsi_sk(&trashed)),
-                ),
-            ]);
+        timed("DynamoDB", "set_trash", async {
+            // Sparse-index swap: a trashed item leaves browse and timeline, and
+            // rejoins them on restore. No `ttl` either way — the sweeper owns expiry.
+            let output = if trash {
+                let trashed = Item {
+                    trash: true,
+                    trashed_date: Some(crate::utils::time::now_as_unix_millis()),
+                    ..item.clone()
+                };
+                let names = HashMap::from([
+                    ("#trash".to_string(), "trash".to_string()),
+                    ("#trashed_date".to_string(), "trashed_date".to_string()),
+                    ("#gsi1pk".to_string(), "GSI1PK".to_string()),
+                    ("#gsi1sk".to_string(), "GSI1SK".to_string()),
+                    ("#gsi2pk".to_string(), "GSI2PK".to_string()),
+                    ("#gsi2sk".to_string(), "GSI2SK".to_string()),
+                ]);
+                let values = HashMap::from([
+                    (":trash".to_string(), AttributeValue::Bool(true)),
+                    (
+                        ":trashed_date".to_string(),
+                        AttributeValue::N(trashed.trashed_date.unwrap_or_default().to_string()),
+                    ),
+                    (
+                        ":gsi4pk".to_string(),
+                        AttributeValue::S(trash_gsi_pk(&item.owner_id)),
+                    ),
+                    (
+                        ":gsi4sk".to_string(),
+                        AttributeValue::S(trash_gsi_sk(&trashed)),
+                    ),
+                ]);
 
-            self.client
-                .update_item()
-                .table_name(&self.table_name)
-                .key("PK", AttributeValue::S(item_pk(&item.item_id)))
-                .key("SK", AttributeValue::S(ITEM_SK.to_string()))
-                .update_expression(
-                    "SET #trash = :trash, #trashed_date = :trashed_date, \
+                self.client
+                    .update_item()
+                    .table_name(&self.table_name)
+                    .key("PK", AttributeValue::S(item_pk(&item.item_id)))
+                    .key("SK", AttributeValue::S(ITEM_SK.to_string()))
+                    .update_expression(
+                        "SET #trash = :trash, #trashed_date = :trashed_date, \
                      GSI4PK = :gsi4pk, GSI4SK = :gsi4sk \
                      REMOVE #gsi1pk, #gsi1sk, #gsi2pk, #gsi2sk",
-                )
-                .set_expression_attribute_names(Some(names))
-                .set_expression_attribute_values(Some(values))
-                .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew)
-                .send()
-                .await
-        } else {
-            let mut expression =
-                String::from("SET #trash = :trash, GSI1PK = :gsi1pk, GSI1SK = :gsi1sk");
-            let mut names = HashMap::from([("#trash".to_string(), "trash".to_string())]);
-            let mut values = HashMap::from([
-                (":trash".to_string(), AttributeValue::Bool(false)),
-                (
-                    ":gsi1pk".to_string(),
-                    AttributeValue::S(children_gsi_pk(&item.parent_id)),
-                ),
-                (
-                    ":gsi1sk".to_string(),
-                    AttributeValue::S(children_gsi_sk(item)),
-                ),
-            ]);
+                    )
+                    .set_expression_attribute_names(Some(names))
+                    .set_expression_attribute_values(Some(values))
+                    .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew)
+                    .send()
+                    .await
+            } else {
+                let mut expression =
+                    String::from("SET #trash = :trash, GSI1PK = :gsi1pk, GSI1SK = :gsi1sk");
+                let mut names = HashMap::from([("#trash".to_string(), "trash".to_string())]);
+                let mut values = HashMap::from([
+                    (":trash".to_string(), AttributeValue::Bool(false)),
+                    (
+                        ":gsi1pk".to_string(),
+                        AttributeValue::S(children_gsi_pk(&item.parent_id)),
+                    ),
+                    (
+                        ":gsi1sk".to_string(),
+                        AttributeValue::S(children_gsi_sk(item)),
+                    ),
+                ]);
 
-            if item.is_media() {
-                expression.push_str(", GSI2PK = :gsi2pk, GSI2SK = :gsi2sk");
-                values.insert(
-                    ":gsi2pk".to_string(),
-                    AttributeValue::S(media_gsi_pk(&item.owner_id)),
-                );
-                values.insert(":gsi2sk".to_string(), AttributeValue::S(media_gsi_sk(item)));
+                if item.is_media() {
+                    expression.push_str(", GSI2PK = :gsi2pk, GSI2SK = :gsi2sk");
+                    values.insert(
+                        ":gsi2pk".to_string(),
+                        AttributeValue::S(media_gsi_pk(&item.owner_id)),
+                    );
+                    values.insert(":gsi2sk".to_string(), AttributeValue::S(media_gsi_sk(item)));
+                }
+
+                for (name, key) in [
+                    ("#trashed_date", "trashed_date"),
+                    ("#gsi4pk", "GSI4PK"),
+                    ("#gsi4sk", "GSI4SK"),
+                ] {
+                    names.insert(name.to_string(), key.to_string());
+                }
+                expression.push_str(" REMOVE #trashed_date, #gsi4pk, #gsi4sk");
+
+                self.client
+                    .update_item()
+                    .table_name(&self.table_name)
+                    .key("PK", AttributeValue::S(item_pk(&item.item_id)))
+                    .key("SK", AttributeValue::S(ITEM_SK.to_string()))
+                    .update_expression(expression)
+                    .set_expression_attribute_names(Some(names))
+                    .set_expression_attribute_values(Some(values))
+                    .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew)
+                    .send()
+                    .await
             }
+            .map_err(|e| StorageError::DynamoDb {
+                context: format!("Failed to update trash state for {}", item.item_id),
+                source: Some(e.into()),
+            })?;
 
-            for (name, key) in [
-                ("#trashed_date", "trashed_date"),
-                ("#gsi4pk", "GSI4PK"),
-                ("#gsi4sk", "GSI4SK"),
-            ] {
-                names.insert(name.to_string(), key.to_string());
-            }
-            expression.push_str(" REMOVE #trashed_date, #gsi4pk, #gsi4sk");
+            let attrs = output.attributes.ok_or_else(|| StorageError::DynamoDb {
+                context: "UpdateItem returned no attributes".to_string(),
+                source: None,
+            })?;
 
-            self.client
-                .update_item()
-                .table_name(&self.table_name)
-                .key("PK", AttributeValue::S(item_pk(&item.item_id)))
-                .key("SK", AttributeValue::S(ITEM_SK.to_string()))
-                .update_expression(expression)
-                .set_expression_attribute_names(Some(names))
-                .set_expression_attribute_values(Some(values))
-                .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew)
-                .send()
-                .await
-        }
-        .map_err(|e| StorageError::DynamoDb {
-            context: format!("Failed to update trash state for {}", item.item_id),
-            source: Some(e.into()),
-        })?;
-
-        let attrs = output.attributes.ok_or_else(|| StorageError::DynamoDb {
-            context: "UpdateItem returned no attributes".to_string(),
-            source: None,
-        })?;
-
-        dynamo_item_to_item(&attrs)
+            dynamo_item_to_item(&attrs)
+        })
+        .await
     }
 
     async fn set_thumbnail_state(
@@ -354,56 +370,65 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
         item: &Item,
         state: ThumbnailState,
     ) -> Result<Item, StorageError> {
-        let output = self
-            .client
-            .update_item()
-            .table_name(&self.table_name)
-            .key("PK", AttributeValue::S(item_pk(&item.item_id)))
-            .key("SK", AttributeValue::S(ITEM_SK.to_string()))
-            .update_expression("SET thumbnail_state = :state")
-            .expression_attribute_values(":state", AttributeValue::S(state.as_str().to_string()))
-            .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew)
-            .send()
-            .await
-            .map_err(|e| StorageError::DynamoDb {
-                context: format!("Failed to set thumbnail state on {}", item.item_id),
-                source: Some(e.into()),
+        timed("DynamoDB", "set_thumbnail_state", async {
+            let output = self
+                .client
+                .update_item()
+                .table_name(&self.table_name)
+                .key("PK", AttributeValue::S(item_pk(&item.item_id)))
+                .key("SK", AttributeValue::S(ITEM_SK.to_string()))
+                .update_expression("SET thumbnail_state = :state")
+                .expression_attribute_values(
+                    ":state",
+                    AttributeValue::S(state.as_str().to_string()),
+                )
+                .return_values(aws_sdk_dynamodb::types::ReturnValue::AllNew)
+                .send()
+                .await
+                .map_err(|e| StorageError::DynamoDb {
+                    context: format!("Failed to set thumbnail state on {}", item.item_id),
+                    source: Some(e.into()),
+                })?;
+
+            let attrs = output.attributes.ok_or_else(|| StorageError::DynamoDb {
+                context: "UpdateItem returned no attributes".to_string(),
+                source: None,
             })?;
 
-        let attrs = output.attributes.ok_or_else(|| StorageError::DynamoDb {
-            context: "UpdateItem returned no attributes".to_string(),
-            source: None,
-        })?;
-
-        dynamo_item_to_item(&attrs)
+            dynamo_item_to_item(&attrs)
+        })
+        .await
     }
 
     async fn delete_item_if_trashed(&self, item_id: &str) -> Result<bool, StorageError> {
-        let result = self
-            .client
-            .delete_item()
-            .table_name(&self.table_name)
-            .key("PK", AttributeValue::S(item_pk(item_id)))
-            .key("SK", AttributeValue::S(ITEM_SK.to_string()))
-            .condition_expression("trash = :true")
-            .expression_attribute_values(":true", AttributeValue::Bool(true))
-            .send()
-            .await;
+        timed("DynamoDB", "delete_item_if_trashed", async {
+            let result = self
+                .client
+                .delete_item()
+                .table_name(&self.table_name)
+                .key("PK", AttributeValue::S(item_pk(item_id)))
+                .key("SK", AttributeValue::S(ITEM_SK.to_string()))
+                .condition_expression("trash = :true")
+                .expression_attribute_values(":true", AttributeValue::Bool(true))
+                .send()
+                .await;
 
-        match result {
-            Ok(_) => Ok(true),
-            // Restored between the scan and the delete: leave its bytes alone.
-            Err(e)
-                if e.as_service_error()
-                    .is_some_and(is_conditional_check_failed) =>
-            {
-                Ok(false)
+            match result {
+                Ok(_) => Ok(true),
+                // Restored between the scan and the delete: leave its bytes alone.
+                Err(e)
+                    if e.as_service_error()
+                        .is_some_and(is_conditional_check_failed) =>
+                {
+                    Ok(false)
+                }
+                Err(e) => Err(StorageError::DynamoDb {
+                    context: format!("Failed to delete trashed item {item_id}"),
+                    source: Some(e.into()),
+                }),
             }
-            Err(e) => Err(StorageError::DynamoDb {
-                context: format!("Failed to delete trashed item {item_id}"),
-                source: Some(e.into()),
-            }),
-        }
+        })
+        .await
     }
 
     async fn query_children(
@@ -412,13 +437,17 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
         limit: i32,
         cursor: Option<String>,
     ) -> Result<(Vec<Item>, Option<String>), StorageError> {
-        self.query_paginated(
-            Some("children-index"),
-            "GSI1PK = :pk",
-            children_gsi_pk(parent_id),
-            limit,
-            cursor,
-            true,
+        timed(
+            "DynamoDB",
+            "query_children",
+            self.query_paginated(
+                Some("children-index"),
+                "GSI1PK = :pk",
+                children_gsi_pk(parent_id),
+                limit,
+                cursor,
+                true,
+            ),
         )
         .await
     }
@@ -429,13 +458,17 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
         limit: i32,
         cursor: Option<String>,
     ) -> Result<(Vec<Item>, Option<String>), StorageError> {
-        self.query_paginated(
-            Some("media-index"),
-            "GSI2PK = :pk",
-            media_gsi_pk(owner_id),
-            limit,
-            cursor,
-            false,
+        timed(
+            "DynamoDB",
+            "query_media",
+            self.query_paginated(
+                Some("media-index"),
+                "GSI2PK = :pk",
+                media_gsi_pk(owner_id),
+                limit,
+                cursor,
+                false,
+            ),
         )
         .await
     }
@@ -446,13 +479,17 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
         limit: i32,
         cursor: Option<String>,
     ) -> Result<(Vec<Item>, Option<String>), StorageError> {
-        self.query_paginated(
-            Some("trash-index"),
-            "GSI4PK = :pk",
-            trash_gsi_pk(owner_id),
-            limit,
-            cursor,
-            false,
+        timed(
+            "DynamoDB",
+            "query_trash",
+            self.query_paginated(
+                Some("trash-index"),
+                "GSI4PK = :pk",
+                trash_gsi_pk(owner_id),
+                limit,
+                cursor,
+                false,
+            ),
         )
         .await
     }
@@ -465,103 +502,115 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
         limit: i32,
         cursor: Option<String>,
     ) -> Result<(Vec<Item>, Option<String>), StorageError> {
-        let mut scan = self
-            .client
-            .scan()
-            .table_name(&self.table_name)
-            .index_name("trash-index")
-            .filter_expression("GSI4SK < :cutoff")
-            .expression_attribute_values(
-                ":cutoff",
-                AttributeValue::S(super::utils::trash_expiry_cutoff(cutoff_ms)),
-            )
-            .limit(limit.clamp(1, 100));
+        timed("DynamoDB", "scan_expired_trash", async {
+            let mut scan = self
+                .client
+                .scan()
+                .table_name(&self.table_name)
+                .index_name("trash-index")
+                .filter_expression("GSI4SK < :cutoff")
+                .expression_attribute_values(
+                    ":cutoff",
+                    AttributeValue::S(super::utils::trash_expiry_cutoff(cutoff_ms)),
+                )
+                .limit(limit.clamp(1, 100));
 
-        if let Some(key) = decode_cursor(cursor.as_deref())? {
-            scan = scan.set_exclusive_start_key(Some(key));
-        }
+            if let Some(key) = decode_cursor(cursor.as_deref())? {
+                scan = scan.set_exclusive_start_key(Some(key));
+            }
 
-        let output = scan.send().await.map_err(|e| StorageError::DynamoDb {
-            context: format!("Failed to scan expired trash before {cutoff_ms}"),
-            source: Some(e.into()),
-        })?;
+            let output = scan.send().await.map_err(|e| StorageError::DynamoDb {
+                context: format!("Failed to scan expired trash before {cutoff_ms}"),
+                source: Some(e.into()),
+            })?;
 
-        let items = output
-            .items
-            .unwrap_or_default()
-            .iter()
-            .map(dynamo_item_to_item)
-            .collect::<Result<Vec<Item>, StorageError>>()?;
+            let items = output
+                .items
+                .unwrap_or_default()
+                .iter()
+                .map(dynamo_item_to_item)
+                .collect::<Result<Vec<Item>, StorageError>>()?;
 
-        Ok((items, encode_cursor(output.last_evaluated_key)?))
+            Ok((items, encode_cursor(output.last_evaluated_key)?))
+        })
+        .await
     }
 
     async fn count_children(&self, parent_id: &str) -> Result<i32, StorageError> {
-        let output = self
-            .client
-            .query()
-            .table_name(&self.table_name)
-            .index_name("children-index")
-            .key_condition_expression("GSI1PK = :pk")
-            .expression_attribute_values(":pk", AttributeValue::S(children_gsi_pk(parent_id)))
-            .select(Select::Count)
-            .send()
-            .await
-            .map_err(|e| StorageError::DynamoDb {
-                context: format!("Failed to count children of {parent_id}"),
-                source: Some(e.into()),
-            })?;
+        timed("DynamoDB", "count_children", async {
+            let output = self
+                .client
+                .query()
+                .table_name(&self.table_name)
+                .index_name("children-index")
+                .key_condition_expression("GSI1PK = :pk")
+                .expression_attribute_values(":pk", AttributeValue::S(children_gsi_pk(parent_id)))
+                .select(Select::Count)
+                .send()
+                .await
+                .map_err(|e| StorageError::DynamoDb {
+                    context: format!("Failed to count children of {parent_id}"),
+                    source: Some(e.into()),
+                })?;
 
-        Ok(output.count)
+            Ok(output.count)
+        })
+        .await
     }
 
     async fn query_grants_received(&self, recipient_id: &str) -> Result<Vec<Grant>, StorageError> {
-        let output = self
-            .client
-            .query()
-            .table_name(&self.table_name)
-            .index_name("shared-with-me-index")
-            .key_condition_expression("GSI3PK = :pk")
-            .expression_attribute_values(
-                ":pk",
-                AttributeValue::S(shared_with_me_gsi_pk(recipient_id)),
-            )
-            .send()
-            .await
-            .map_err(|e| StorageError::DynamoDb {
-                context: format!("Failed to query grants for {recipient_id}"),
-                source: Some(e.into()),
-            })?;
+        timed("DynamoDB", "query_grants_received", async {
+            let output = self
+                .client
+                .query()
+                .table_name(&self.table_name)
+                .index_name("shared-with-me-index")
+                .key_condition_expression("GSI3PK = :pk")
+                .expression_attribute_values(
+                    ":pk",
+                    AttributeValue::S(shared_with_me_gsi_pk(recipient_id)),
+                )
+                .send()
+                .await
+                .map_err(|e| StorageError::DynamoDb {
+                    context: format!("Failed to query grants for {recipient_id}"),
+                    source: Some(e.into()),
+                })?;
 
-        output
-            .items
-            .unwrap_or_default()
-            .iter()
-            .map(dynamo_item_to_grant)
-            .collect()
+            output
+                .items
+                .unwrap_or_default()
+                .iter()
+                .map(dynamo_item_to_grant)
+                .collect()
+        })
+        .await
     }
 
     async fn query_grants_issued(&self, owner_id: &str) -> Result<Vec<Grant>, StorageError> {
-        let output = self
-            .client
-            .query()
-            .table_name(&self.table_name)
-            .key_condition_expression("PK = :pk AND begins_with(SK, :sk)")
-            .expression_attribute_values(":pk", AttributeValue::S(owner_pk(owner_id)))
-            .expression_attribute_values(":sk", AttributeValue::S("GRANT#".to_string()))
-            .send()
-            .await
-            .map_err(|e| StorageError::DynamoDb {
-                context: format!("Failed to query issued grants for {owner_id}"),
-                source: Some(e.into()),
-            })?;
+        timed("DynamoDB", "query_grants_issued", async {
+            let output = self
+                .client
+                .query()
+                .table_name(&self.table_name)
+                .key_condition_expression("PK = :pk AND begins_with(SK, :sk)")
+                .expression_attribute_values(":pk", AttributeValue::S(owner_pk(owner_id)))
+                .expression_attribute_values(":sk", AttributeValue::S("GRANT#".to_string()))
+                .send()
+                .await
+                .map_err(|e| StorageError::DynamoDb {
+                    context: format!("Failed to query issued grants for {owner_id}"),
+                    source: Some(e.into()),
+                })?;
 
-        output
-            .items
-            .unwrap_or_default()
-            .iter()
-            .map(dynamo_item_to_grant)
-            .collect()
+            output
+                .items
+                .unwrap_or_default()
+                .iter()
+                .map(dynamo_item_to_grant)
+                .collect()
+        })
+        .await
     }
 
     async fn put_intents(&self, intents: &[Intent]) -> Result<(), StorageError> {
@@ -579,42 +628,48 @@ impl crate::repository::DynamoDbRepositoryTrait for DynamoDbRepository {
             })
             .collect::<Result<Vec<WriteRequest>, StorageError>>()?;
 
-        self.batch_write(requests).await
+        timed("DynamoDB", "put_intents", self.batch_write(requests)).await
     }
 
     async fn get_intent(&self, item_id: &str) -> Result<Option<Intent>, StorageError> {
-        let output = self
-            .client
-            .get_item()
-            .table_name(&self.table_name)
-            .key("PK", AttributeValue::S(super::utils::intent_pk(item_id)))
-            .key("SK", AttributeValue::S(ITEM_SK.to_string()))
-            .send()
-            .await
-            .map_err(|e| StorageError::DynamoDb {
-                context: format!("Failed to get intent {item_id}"),
-                source: Some(e.into()),
-            })?;
+        timed("DynamoDB", "get_intent", async {
+            let output = self
+                .client
+                .get_item()
+                .table_name(&self.table_name)
+                .key("PK", AttributeValue::S(super::utils::intent_pk(item_id)))
+                .key("SK", AttributeValue::S(ITEM_SK.to_string()))
+                .send()
+                .await
+                .map_err(|e| StorageError::DynamoDb {
+                    context: format!("Failed to get intent {item_id}"),
+                    source: Some(e.into()),
+                })?;
 
-        output
-            .item
-            .map(|attrs| dynamo_item_to_intent(&attrs))
-            .transpose()
+            output
+                .item
+                .map(|attrs| dynamo_item_to_intent(&attrs))
+                .transpose()
+        })
+        .await
     }
 
     async fn delete_intent(&self, item_id: &str) -> Result<(), StorageError> {
-        self.client
-            .delete_item()
-            .table_name(&self.table_name)
-            .key("PK", AttributeValue::S(super::utils::intent_pk(item_id)))
-            .key("SK", AttributeValue::S(ITEM_SK.to_string()))
-            .send()
-            .await
-            .map_err(|e| StorageError::DynamoDb {
-                context: format!("Failed to delete intent {item_id}"),
-                source: Some(e.into()),
-            })?;
-        Ok(())
+        timed("DynamoDB", "delete_intent", async {
+            self.client
+                .delete_item()
+                .table_name(&self.table_name)
+                .key("PK", AttributeValue::S(super::utils::intent_pk(item_id)))
+                .key("SK", AttributeValue::S(ITEM_SK.to_string()))
+                .send()
+                .await
+                .map_err(|e| StorageError::DynamoDb {
+                    context: format!("Failed to delete intent {item_id}"),
+                    source: Some(e.into()),
+                })?;
+            Ok(())
+        })
+        .await
     }
 }
 

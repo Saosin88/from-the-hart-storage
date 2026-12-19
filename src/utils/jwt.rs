@@ -21,6 +21,9 @@ pub struct Claims {
     pub iat: Option<i64>,
     /// Principal-level capabilities (e.g. `["storage"]`). Absent == empty.
     pub entitlements: Option<Vec<String>>,
+    /// Firebase UID (Principal ID) — logging only; authorization never reads it.
+    #[serde(default)]
+    pub sub: Option<String>,
 }
 
 /// Decode an authorization header into [`Claims`]. Parse-only — signature verified by the gateway.
@@ -65,6 +68,12 @@ impl Claims {
             .iter()
             .any(|entitlement| entitlement == "storage")
     }
+
+    /// The Principal's Firebase UID — logging only; never used for authorization.
+    #[must_use]
+    pub fn sub(&self) -> Option<&str> {
+        self.sub.as_deref()
+    }
 }
 
 #[cfg(test)]
@@ -101,6 +110,7 @@ mod tests {
             exp: None,
             iat: None,
             entitlements,
+            sub: None,
         }
     }
 

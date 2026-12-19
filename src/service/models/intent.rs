@@ -11,6 +11,13 @@ pub struct Intent {
     pub parent_id: String,
     pub name: String,
     pub content_type: String,
+    /// Request correlation ID linking the async indexing logs back to the upload.
+    /// Empty on legacy records; the worker mints a fresh UUID in that case.
+    #[serde(default)]
+    pub correlation_id: String,
+    /// JWT `sub` of the uploader (logging only, absent on legacy records).
+    #[serde(default)]
+    pub principal_id: Option<String>,
     /// Crash-safety expiry (Unix **seconds**, as DynamoDB TTL requires) — the
     /// intent is deleted once the item is written.
     pub ttl: i64,
@@ -34,8 +41,22 @@ impl Intent {
             parent_id,
             name,
             content_type,
+            correlation_id: String::new(),
+            principal_id: None,
             ttl: time::now_as_unix_secs() + INTENT_TTL_SECS,
         }
+    }
+
+    /// Attach the upload request's correlation context (logging only).
+    #[must_use]
+    pub fn with_trace(
+        mut self,
+        correlation_id: impl Into<String>,
+        principal_id: Option<String>,
+    ) -> Self {
+        self.correlation_id = correlation_id.into();
+        self.principal_id = principal_id;
+        self
     }
 }
 
@@ -80,8 +101,25 @@ mod tests {
 
     #[test]
     fn test_intent_serde_roundtrip() {
-        let intent = intent();
+        let intent = intent().with_trace("cid-1", Some("principal-1".into()));
         let json = serde_json::to_string(&intent).unwrap();
         assert_eq!(serde_json::from_str::<Intent>(&json).unwrap(), intent);
+        assert_eq!(intent.correlation_id, "cid-1");
+        assert_eq!(intent.principal_id.as_deref(), Some("principal-1"));
+    }
+
+    #[test]
+    fn test_legacy_intent_without_trace_fields_deserializes() {
+        let json = serde_json::json!({
+            "item_id": "i1",
+            "owner_id": OWNER,
+            "parent_id": format!("ROOT#{OWNER}"),
+            "name": "cat.jpg",
+            "content_type": "image/jpeg",
+            "ttl": 1
+        });
+        let intent: Intent = serde_json::from_value(json).unwrap();
+        assert!(intent.correlation_id.is_empty());
+        assert_eq!(intent.principal_id, None);
     }
 }
